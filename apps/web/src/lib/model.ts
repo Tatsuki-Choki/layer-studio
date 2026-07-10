@@ -1,13 +1,18 @@
 import type { AssetRef, Layer, LayerType, ShapeKind, TextLayer } from '@layer-studio/core';
 
-export const LAYER_LABELS: Record<LayerType, string> = {
-  text: 'テキスト',
-  rectangle: '長方形',
-  ellipse: '楕円',
-  line: '線',
-  image: '画像',
-  shape: '図形',
-};
+export { LAYER_LABELS } from '@layer-studio/core';
+import { LAYER_LABELS } from '@layer-studio/core';
+
+/** ストア初期値と doc⇔CSS 座標変換（E2Eテスト含む）の唯一のソース */
+export const DEFAULT_ZOOM = 0.72;
+
+/** Web で新規作成するレイヤーの既定色（E2Eテストの期待色もここを参照する） */
+export const DEFAULT_LAYER_FILLS = {
+  text: '#162034',
+  rectangle: '#5d78ff',
+  ellipse: '#ffb85c',
+  shape: '#5d78ff',
+} as const;
 
 export const SHAPE_LABELS: Record<ShapeKind, string> = {
   triangle: '三角形',
@@ -37,18 +42,14 @@ export function canvasFontFamily(fontFamily: TextLayer['fontFamily']): string {
 }
 
 /** ツールごとの既定サイズ。ドラッグせずクリックだけした場合、この大きさをクリック位置中心に配置する。 */
-export function defaultLayerSize(type: Exclude<LayerType, 'image'>): { width: number; height: number } {
+export function defaultLayerSize(type: Exclude<LayerType, 'image'>, shape?: ShapeKind): { width: number; height: number } {
   switch (type) {
     case 'text': return { width: 360, height: 180 };
     case 'rectangle': return { width: 360, height: 180 };
     case 'ellipse': return { width: 240, height: 240 };
     case 'line': return { width: 200, height: 0 };
-    case 'shape': return { width: 200, height: 200 };
+    case 'shape': return shape === 'arrow' ? { width: 240, height: 130 } : { width: 200, height: 200 };
   }
-}
-
-export function defaultShapeSize(shape: ShapeKind): { width: number; height: number } {
-  return shape === 'arrow' ? { width: 240, height: 130 } : { width: 200, height: 200 };
 }
 
 type LayerSeed = Partial<Omit<Layer, 'id' | 'type'>> & {
@@ -84,7 +85,7 @@ export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
         lineHeight: 1.25,
         letterSpacing: 0,
         textAlign: 'left',
-        fill: '#162034',
+        fill: DEFAULT_LAYER_FILLS.text,
         ...seed,
         id,
         type,
@@ -92,7 +93,7 @@ export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
     case 'rectangle':
       return {
         ...common,
-        fill: '#5d78ff',
+        fill: DEFAULT_LAYER_FILLS.rectangle,
         stroke: '#4d63d8',
         strokeWidth: 0,
         cornerRadius: 36,
@@ -105,7 +106,7 @@ export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
         ...common,
         width: seed.width ?? 240,
         height: seed.height ?? 240,
-        fill: '#ffb85c',
+        fill: DEFAULT_LAYER_FILLS.ellipse,
         stroke: '#d9892f',
         strokeWidth: 0,
         ...seed,
@@ -140,7 +141,7 @@ export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
       return {
         ...common,
         shape: seed.shape ?? 'triangle',
-        fill: '#5d78ff',
+        fill: DEFAULT_LAYER_FILLS.shape,
         stroke: '#4d63d8',
         strokeWidth: 0,
         ...seed,

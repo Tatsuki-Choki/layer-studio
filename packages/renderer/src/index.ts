@@ -1,4 +1,19 @@
-import { hasImageAdjustments, imageAdjustmentsMatrix, shapePoints, type DesignPage, type DocumentV1, type Layer, type ShapeLayer, type TextLayer } from '@layer-studio/core';
+import {
+  clipBaseFor,
+  gradientCoords,
+  hasImageAdjustments,
+  imageAdjustmentsMatrix,
+  shapePoints,
+  textStylePasses,
+  verticalTextLayout,
+  type DesignPage,
+  type DocumentV1,
+  type Layer,
+  type ShapeLayer,
+  type TextLayer,
+} from '@layer-studio/core';
+
+export { clipBaseFor };
 
 export type AssetResolver = (assetId: string) => string | Promise<string>;
 
@@ -34,36 +49,12 @@ function textBody(layer: TextLayer, paint: PaintPass): string {
   const kernAt = (globalIndex: number) => layer.kerning?.[String(globalIndex)] ?? 0;
 
   if (layer.writingMode === 'vertical') {
-    const columns = layer.text.split('\n');
-    const columnAdvance = layer.fontSize * layer.lineHeight;
-    const align = layer.verticalAlign ?? 'top';
-    let globalBase = 0;
-    const texts = columns.map((column, index) => {
-      const chars = Array.from(column);
-      const sizes = chars.map((_, charIndex) => layer.charSizes?.[String(globalBase + charIndex)] ?? layer.fontSize);
-      const advances = sizes.map((size) => size + layer.letterSpacing);
-      const gaps = chars.map((_, charIndex) => (charIndex === 0 ? 0 : kernAt(globalBase + charIndex - 1)));
-      const contentHeight = chars.length
-        ? advances.reduce((sum, value) => sum + value, 0) + gaps.reduce((sum, value) => sum + value, 0)
-        : layer.fontSize + layer.letterSpacing;
-      const startY = align === 'center'
-        ? layer.y + (layer.height - contentHeight) / 2
-        : align === 'bottom'
-          ? layer.y + layer.height - contentHeight
-          : layer.y;
-      const centerX = layer.x + layer.width - columnAdvance * index - columnAdvance / 2;
-      let cursorY = startY;
-      const spans = chars.map((char, charIndex) => {
-        cursorY += gaps[charIndex]!;
-        const centerY = cursorY + advances[charIndex]! / 2;
-        cursorY += advances[charIndex]!;
-        const sizeAttr = sizes[charIndex] !== layer.fontSize ? ` font-size="${sizes[charIndex]}"` : '';
-        return `<tspan x="${centerX}" y="${centerY}"${sizeAttr}>${escapeXml(char)}</tspan>`;
-      }).join('');
-      globalBase += chars.length + 1;
-      return `<text text-anchor="middle" dominant-baseline="central" ${fontAttrs} fill="${escapeXml(paint.fill)}"${strokeAttrs} xml:space="preserve">${spans || ' '}</text>`;
-    });
-    return `<g>${texts.join('')}</g>`;
+    // グリフ配置は core の verticalTextLayout（fabric キャンバスと共有）に委譲する
+    const spans = verticalTextLayout(layer, layer.width, layer.height).map((glyph) => {
+      const sizeAttr = glyph.size !== layer.fontSize ? ` font-size="${glyph.size}"` : '';
+      return `<tspan x="${layer.x + glyph.x}" y="${layer.y + glyph.y}"${sizeAttr}>${escapeXml(glyph.char)}</tspan>`;
+    }).join('');
+    return `<g><text text-anchor="middle" dominant-baseline="central" ${fontAttrs} fill="${escapeXml(paint.fill)}"${strokeAttrs} xml:space="preserve">${spans || ' '}</text></g>`;
   }
 
   const { x, anchor } = textAnchor(layer);
@@ -101,39 +92,9 @@ function shapePointsAttr(layer: ShapeLayer): string {
     .join(' ');
 }
 
-function gradientCoords(angle: number) {
-  const radians = (angle * Math.PI) / 180;
-  const dx = Math.cos(radians) / 2;
-  const dy = Math.sin(radians) / 2;
-  return { x1: 0.5 - dx, y1: 0.5 - dy, x2: 0.5 + dx, y2: 0.5 + dy };
-}
-
 function renderText(layer: TextLayer): string {
   const defs: string[] = [];
-  const passes: string[] = [];
-  const widestStroke = [...(layer.strokes ?? [])].sort((a, b) => b.width - a.width)[0];
-  const silhouetteStroke = (color: string) => (widestStroke && widestStroke.width > 0
-    ? { color, width: widestStroke.width * 2 }
-    : undefined);
-
-  if (layer.dropShadow?.enabled) {
-    const shadow = layer.dropShadow;
-    const filterId = `ls-ds-${layer.id}`;
-    defs.push(`<filter id="${filterId}" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="${shadow.blur / 2}"/></filter>`);
-    passes.push(`<g transform="translate(${shadow.offsetX} ${shadow.offsetY})" opacity="${shadow.opacity}" filter="url(#${filterId})">${textBody(layer, { fill: shadow.color, stroke: silhouetteStroke(shadow.color) })}</g>`);
-  }
-
-  if (layer.outerGlow?.enabled) {
-    const glow = layer.outerGlow;
-    const filterId = `ls-og-${layer.id}`;
-    defs.push(`<filter id="${filterId}" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="${Math.max(glow.blur, .5) / 2}"/></filter>`);
-    const fatten = { color: glow.color, width: (widestStroke?.width ?? 0) * 2 + Math.max(2, glow.blur / 3) };
-    passes.push(`<g opacity="${glow.opacity}" filter="url(#${filterId})">${textBody(layer, { fill: glow.color, stroke: fatten })}</g>`);
-  }
-
-  for (const stroke of [...(layer.strokes ?? [])].filter((item) => item.width > 0).sort((a, b) => b.width - a.width)) {
-    passes.push(textBody(layer, { fill: 'none', stroke: { color: stroke.color, width: stroke.width * 2 } }));
-  }
+  const bodies: string[] = [];
 
   let fill = layer.fill;
   if (layer.gradient?.enabled) {
@@ -142,10 +103,24 @@ function renderText(layer: TextLayer): string {
     defs.push(`<linearGradient id="${gradientId}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"><stop offset="0" stop-color="${escapeXml(layer.gradient.from)}"/><stop offset="1" stop-color="${escapeXml(layer.gradient.to)}"/></linearGradient>`);
     fill = `url(#${gradientId})`;
   }
-  passes.push(textBody(layer, { fill }));
+
+  // パス構成（順序・シルエット幅・太らせ量）は core の textStylePasses（fabric キャンバスと共有）
+  for (const pass of textStylePasses(layer)) {
+    if (pass.kind === 'shadow' || pass.kind === 'glow') {
+      const filterId = pass.kind === 'shadow' ? `ls-ds-${layer.id}` : `ls-og-${layer.id}`;
+      defs.push(`<filter id="${filterId}" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="${pass.blur / 2}"/></filter>`);
+      const stroke = pass.silhouetteStrokeWidth > 0 ? { color: pass.color, width: pass.silhouetteStrokeWidth } : undefined;
+      const translate = pass.kind === 'shadow' ? ` transform="translate(${pass.offsetX} ${pass.offsetY})"` : '';
+      bodies.push(`<g${translate} opacity="${pass.opacity}" filter="url(#${filterId})">${textBody(layer, { fill: pass.color, stroke })}</g>`);
+    } else if (pass.kind === 'stroke') {
+      bodies.push(textBody(layer, { fill: 'none', stroke: { color: pass.color, width: pass.width } }));
+    } else {
+      bodies.push(textBody(layer, { fill }));
+    }
+  }
 
   const defsMarkup = defs.length ? `<defs>${defs.join('')}</defs>` : '';
-  return `${defsMarkup}<g${rotationTransform(layer)} opacity="${layer.opacity}">${passes.join('')}</g>`;
+  return `${defsMarkup}<g${rotationTransform(layer)} opacity="${layer.opacity}">${bodies.join('')}</g>`;
 }
 
 async function renderLayer(layer: Layer, resolveAsset?: AssetResolver): Promise<string> {
@@ -211,18 +186,6 @@ async function clipDefFor(base: Layer, clipId: string, resolveAsset?: AssetResol
   return { def: `<clipPath id="${clipId}">${clipShape(base)}</clipPath>`, attribute: 'clip-path' };
 }
 
-/** Photoshop semantics: a clipped layer clips to the nearest non-clipped layer below it. */
-export function clipBaseFor(page: DesignPage, layerId: string): Layer | undefined {
-  const index = page.layerOrder.indexOf(layerId);
-  if (index <= 0) return undefined;
-  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-    const candidate = page.layers[page.layerOrder[cursor]!];
-    if (!candidate) continue;
-    if (!candidate.clipToBelow) return candidate;
-  }
-  return undefined;
-}
-
 export async function renderDocumentToSvg(document: DocumentV1, resolveAsset?: AssetResolver, pageId?: string): Promise<string> {
   const page: DesignPage | undefined = pageId ? document.pages.find((candidate) => candidate.id === pageId) : document.pages[0];
   if (!page) throw new Error(`Page not found: ${pageId ?? 'first'}`);
@@ -235,9 +198,9 @@ export async function renderDocumentToSvg(document: DocumentV1, resolveAsset?: A
     if (base) usedBases.set(base.id, base);
   }
   const clipDefs = new Map<string, ClipDef>();
-  for (const base of usedBases.values()) {
+  await Promise.all([...usedBases.values()].map(async (base) => {
     clipDefs.set(base.id, await clipDefFor(base, `ls-clip-${base.id}`, resolveAsset));
-  }
+  }));
 
   const layers = await Promise.all(page.layerOrder.map(async (id) => {
     const layer = page.layers[id];

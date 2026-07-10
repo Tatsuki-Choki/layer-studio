@@ -11,7 +11,7 @@ import type {
 } from '@layer-studio/core';
 import { create } from 'zustand';
 import { ApiError, studioApi, type DocumentSummary } from '../lib/api';
-import { clamp, defaultLayerSize, defaultShapeSize, makeLayer } from '../lib/model';
+import { clamp, DEFAULT_ZOOM, defaultLayerSize, makeLayer } from '../lib/model';
 
 export type EditorTool = 'select' | 'hand' | 'text' | 'rectangle' | 'ellipse' | 'line' | 'shape';
 export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
@@ -128,12 +128,13 @@ function messageFromError(error: unknown) {
   return '予期しないエラーが発生しました';
 }
 
-function activePage(state: Pick<StudioState, 'envelope' | 'activePageId'>): DesignPage | undefined {
+/** アクティブページの解決（不明な pageId は先頭ページへフォールバック）。UI 側もこれを使う。 */
+export function activePage(state: Pick<StudioState, 'envelope' | 'activePageId'>): DesignPage | undefined {
   return state.envelope?.document.pages.find((page) => page.id === state.activePageId) ?? state.envelope?.document.pages[0];
 }
 
 function cleanSelection(envelope: DocumentEnvelope, pageId: string | null, ids: string[]) {
-  const page = envelope.document.pages.find((candidate) => candidate.id === pageId) ?? envelope.document.pages[0];
+  const page = activePage({ envelope, activePageId: pageId });
   return ids.filter((id) => Boolean(page?.layers[id]));
 }
 
@@ -254,7 +255,7 @@ export const useEditorStore = create<StudioState>((set, get) => {
     selectedIds: [],
     clipboardIds: [],
     tool: 'select',
-    zoom: 0.72,
+    zoom: DEFAULT_ZOOM,
     loading: false,
     saveState: 'idle',
     connected: false,
@@ -346,7 +347,7 @@ export const useEditorStore = create<StudioState>((set, get) => {
       const page = activePage(get());
       if (!page) return;
       const shape = type === 'shape' ? (seed?.shape ?? get().shapeKind) : undefined;
-      const fallback = type === 'shape' ? defaultShapeSize(shape!) : defaultLayerSize(type);
+      const fallback = defaultLayerSize(type, shape);
       const layer = makeLayer(type, {
         x: seed?.x ?? Math.max(40, (page.canvas.width - fallback.width) / 2),
         y: seed?.y ?? Math.max(40, (page.canvas.height - fallback.height) / 2),

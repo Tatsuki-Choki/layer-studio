@@ -329,20 +329,8 @@ export function applyCommandBatch(document: DocumentV1, commands: EditorCommand[
 }
 
 export function validateDocument(document: unknown): DocumentV1 {
-  let candidate = document;
-  if (candidate && typeof candidate === 'object' && (candidate as { schemaVersion?: number }).schemaVersion === 1) {
-    const legacy = candidate as Record<string, unknown>;
-    candidate = {
-      schemaVersion: 2,
-      id: legacy.id,
-      name: legacy.name,
-      pages: [{ id: legacy.id, name: 'ページ 1', canvas: legacy.canvas, layerOrder: legacy.layerOrder, layers: legacy.layers }],
-      assets: legacy.assets,
-      createdAt: legacy.createdAt,
-      updatedAt: legacy.updatedAt,
-    };
-  }
-  const parsed = documentSchema.parse(candidate);
+  // v1→v2 マイグレーションは documentSchema の z.preprocess が行う（types.ts の migrateLegacyDocument）
+  const parsed = documentSchema.parse(document);
   assertInvariants(parsed);
   return parsed;
 }

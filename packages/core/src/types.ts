@@ -20,9 +20,23 @@ const layerBaseShape = {
   clipToBelow: z.boolean().optional(),
 };
 
+/**
+ * テキスト系プロパティの許容範囲。zod スキーマとUI（クランプ・スライダー範囲）の唯一のソース。
+ * ここを変えればスキーマ検証とキャンバス操作のクランプが一緒に追従する。
+ */
+export const TEXT_LIMITS = {
+  fontSize: { min: 6, max: 1_000 },
+  letterSpacing: { min: -20, max: 100 },
+  kerning: { min: -200, max: 400 },
+  strokeWidth: { min: 0, max: 80 },
+  effectBlur: { min: 0, max: 120 },
+  effectOffset: { min: -120, max: 120 },
+  maxStrokes: 5,
+} as const;
+
 export const textStrokeSchema = z.object({
   color: colorSchema,
-  width: z.number().finite().min(0).max(80),
+  width: z.number().finite().min(TEXT_LIMITS.strokeWidth.min).max(TEXT_LIMITS.strokeWidth.max),
 });
 
 export const textGradientSchema = z.object({
@@ -35,16 +49,16 @@ export const textGradientSchema = z.object({
 export const textOuterGlowSchema = z.object({
   enabled: z.boolean(),
   color: colorSchema,
-  blur: z.number().finite().min(0).max(120),
+  blur: z.number().finite().min(TEXT_LIMITS.effectBlur.min).max(TEXT_LIMITS.effectBlur.max),
   opacity: z.number().min(0).max(1),
 });
 
 export const textDropShadowSchema = z.object({
   enabled: z.boolean(),
   color: colorSchema,
-  offsetX: z.number().finite().min(-120).max(120),
-  offsetY: z.number().finite().min(-120).max(120),
-  blur: z.number().finite().min(0).max(120),
+  offsetX: z.number().finite().min(TEXT_LIMITS.effectOffset.min).max(TEXT_LIMITS.effectOffset.max),
+  offsetY: z.number().finite().min(TEXT_LIMITS.effectOffset.min).max(TEXT_LIMITS.effectOffset.max),
+  blur: z.number().finite().min(TEXT_LIMITS.effectBlur.min).max(TEXT_LIMITS.effectBlur.max),
   opacity: z.number().min(0).max(1),
 });
 
@@ -53,22 +67,22 @@ export const textLayerSchema = z.object({
   type: z.literal('text'),
   text: z.string().max(20_000),
   fontFamily: z.enum(['Noto Sans JP', 'Noto Serif JP']),
-  fontSize: z.number().finite().min(6).max(1_000),
+  fontSize: z.number().finite().min(TEXT_LIMITS.fontSize.min).max(TEXT_LIMITS.fontSize.max),
   fontWeight: z.number().int().min(100).max(900),
   lineHeight: z.number().finite().min(0.5).max(4),
-  letterSpacing: z.number().finite().min(-20).max(100),
+  letterSpacing: z.number().finite().min(TEXT_LIMITS.letterSpacing.min).max(TEXT_LIMITS.letterSpacing.max),
   textAlign: z.enum(['left', 'center', 'right']),
   fill: colorSchema,
   /** 縦書き。vertical のとき行は右→左の列になる */
   writingMode: z.enum(['horizontal', 'vertical']).optional(),
   /** ペアカーニング。キー=文字間ギャップの左側文字の通し index（改行も1文字と数える）、値=px */
-  kerning: z.record(z.string().regex(/^\d+$/), z.number().finite().min(-200).max(400)).optional(),
+  kerning: z.record(z.string().regex(/^\d+$/), z.number().finite().min(TEXT_LIMITS.kerning.min).max(TEXT_LIMITS.kerning.max)).optional(),
   /** 文字単位のフォントサイズ上書き。キー=文字の通し index、値=px */
-  charSizes: z.record(z.string().regex(/^\d+$/), z.number().finite().min(6).max(1_000)).optional(),
+  charSizes: z.record(z.string().regex(/^\d+$/), z.number().finite().min(TEXT_LIMITS.fontSize.min).max(TEXT_LIMITS.fontSize.max)).optional(),
   /** 縦書き時の列の揃え基準 */
   verticalAlign: z.enum(['top', 'center', 'bottom']).optional(),
   /** Photoshop 風レイヤースタイル（いずれも任意） */
-  strokes: z.array(textStrokeSchema).max(5).optional(),
+  strokes: z.array(textStrokeSchema).max(TEXT_LIMITS.maxStrokes).optional(),
   gradient: textGradientSchema.optional(),
   outerGlow: textOuterGlowSchema.optional(),
   dropShadow: textDropShadowSchema.optional(),

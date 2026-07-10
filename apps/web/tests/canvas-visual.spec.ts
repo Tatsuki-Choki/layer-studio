@@ -1,15 +1,22 @@
 import { expect, test, type Page } from '@playwright/test';
+import { DEFAULT_CANVAS_BACKGROUND } from '@layer-studio/core';
+import { DEFAULT_LAYER_FILLS, DEFAULT_ZOOM } from '../src/lib/model';
 
 const screenshotRoot = '../../../output/playwright';
-const DOC_SIZE = 1080;
-/** ストアの初期ズーム（editor-store の zoom: 0.72）。doc座標⇔CSS座標の変換に使う。 */
-const ZOOM = 0.72;
-
-const RECT_FILL: Rgb = [93, 120, 255]; // #5d78ff
-const ELLIPSE_FILL: Rgb = [255, 184, 92]; // #ffb85c
-const BACKGROUND: Rgb = [255, 253, 248]; // #fffdf8
+const DOC_SIZE = 1080; // 「正方形」プリセットのサイズ
+/** doc座標⇔CSS座標の変換に使う（ストア初期ズームと同一ソース） */
+const ZOOM = DEFAULT_ZOOM;
 
 type Rgb = [number, number, number];
+
+function hexToRgb(hex: string): Rgb {
+  return [Number.parseInt(hex.slice(1, 3), 16), Number.parseInt(hex.slice(3, 5), 16), Number.parseInt(hex.slice(5, 7), 16)];
+}
+
+// アプリの既定色を参照する（既定が変わってもテストが追従する）
+const RECT_FILL = hexToRgb(DEFAULT_LAYER_FILLS.rectangle);
+const ELLIPSE_FILL = hexToRgb(DEFAULT_LAYER_FILLS.ellipse);
+const BACKGROUND = hexToRgb(DEFAULT_CANVAS_BACKGROUND);
 
 test.use({ viewport: { width: 1440, height: 900 } });
 

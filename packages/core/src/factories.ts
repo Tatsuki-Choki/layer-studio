@@ -2,6 +2,18 @@ import type { DocumentV1, Layer, LayerType } from './types.js';
 
 const randomUUID = () => globalThis.crypto.randomUUID();
 
+export const DEFAULT_CANVAS_BACKGROUND = '#fffdf8';
+
+/** レイヤー種別の日本語表示名（新規レイヤーの既定名・UIラベル共用） */
+export const LAYER_LABELS: Record<LayerType, string> = {
+  text: 'テキスト',
+  rectangle: '長方形',
+  ellipse: '楕円',
+  line: '線',
+  image: '画像',
+  shape: '図形',
+};
+
 type CreateDocumentOptions = {
   id?: string;
   name?: string;
@@ -23,7 +35,7 @@ export function createDocument(options: CreateDocumentOptions = {}): DocumentV1 
       canvas: {
         width: options.width ?? 1080,
         height: options.height ?? 1080,
-        background: options.background ?? '#fffdf8',
+        background: options.background ?? DEFAULT_CANVAS_BACKGROUND,
       },
       layerOrder: [],
       layers: {},
@@ -41,14 +53,7 @@ export function createLayer<T extends LayerType>(type: T, options: CreateLayerOp
   const id = options.id ?? randomUUID();
   const common = {
     id,
-    name: options.name ?? ({
-      text: 'テキスト',
-      rectangle: '長方形',
-      ellipse: '楕円',
-      line: '線',
-      image: '画像',
-      shape: '図形',
-    } satisfies Record<LayerType, string>)[type],
+    name: options.name ?? LAYER_LABELS[type],
     visible: options.visible ?? true,
     locked: options.locked ?? false,
     opacity: options.opacity ?? 1,

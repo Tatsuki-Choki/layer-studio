@@ -12,9 +12,24 @@ import {
   Rect,
   Textbox,
 } from 'fabric';
-import { hasImageAdjustments, imageAdjustmentsMatrix, shapePoints, type DesignPage, type Layer, type LayerType, type ShapeKind, type ShapeLayer, type TextLayer } from '@layer-studio/core';
+import {
+  clipBaseFor,
+  gradientCoords,
+  hasImageAdjustments,
+  imageAdjustmentsMatrix,
+  shapePoints,
+  TEXT_LIMITS,
+  textStylePasses,
+  verticalTextLayout,
+  type DesignPage,
+  type Layer,
+  type LayerType,
+  type ShapeKind,
+  type ShapeLayer,
+  type TextLayer,
+} from '@layer-studio/core';
 import { studioApi } from '../lib/api';
-import { canvasFontFamily, defaultLayerSize, defaultShapeSize } from '../lib/model';
+import { canvasFontFamily, clamp, defaultLayerSize } from '../lib/model';
 import { useEditorStore, type EditorTool } from '../store/editor-store';
 
 /** ドラッグで描画できるツール（画像除く全レイヤー種＝ addLayer が受け付ける集合と一致） */
@@ -112,6 +127,29 @@ function loadAssetImage(assetId: string): Promise<HTMLImageElement> {
 }
 
 /**
+ * レタッチ適用済み画像のキャッシュ（アセットごとに直近1件）。
+ * ドキュメントは編集のたびに再構築されるため、行列が変わらない限り
+ * フル解像度へのフィルタ再適用（数十ms/枚）を繰り返さないようにする。
+ * 同一アセットを異なるレタッチ値で複数配置した場合のみ再計算が起きる。
+ */
+const filteredImageCache = new Map<string, { key: string; element: HTMLCanvasElement }>();
+async function adjustedImageSource(layer: Extract<Layer, { type: 'image' }>): Promise<HTMLImageElement | HTMLCanvasElement> {
+  const element = await loadAssetImage(layer.assetId);
+  if (!hasImageAdjustments(layer.adjustments)) return element;
+  // 書き出し（SVG feColorMatrix）と同じ行列を適用して WYSIWYG を保つ
+  const matrix = imageAdjustmentsMatrix(layer.adjustments!);
+  const key = matrix.join(',');
+  const cached = filteredImageCache.get(layer.assetId);
+  if (cached?.key === key) return cached.element;
+  const staging = new FabricImage(element);
+  staging.filters = [new filters.ColorMatrix({ matrix })];
+  staging.applyFilters();
+  const filtered = staging.getElement() as HTMLCanvasElement;
+  filteredImageCache.set(layer.assetId, { key, element: filtered });
+  return filtered;
+}
+
+/**
  * fabric は charSpacing が 0 だと行をまとめて 1 回で描くため、
  * ペアカーニングがあるときは極小値を入れて 1 文字ずつの描画パスを強制する。
  */
@@ -139,13 +177,6 @@ function fabricStylesFromCharSizes(layer: TextLayer): Record<number, Record<numb
   return styles;
 }
 
-function gradientCoords(angle: number) {
-  const radians = (angle * Math.PI) / 180;
-  const dx = Math.cos(radians) / 2;
-  const dy = Math.sin(radians) / 2;
-  return { x1: 0.5 - dx, y1: 0.5 - dy, x2: 0.5 + dx, y2: 0.5 + dy };
-}
-
 function deviceScale(object: FabricObject): number {
   const canvas = object.canvas;
   if (!canvas) return 1;
@@ -158,44 +189,29 @@ type TextPaintHooks = {
   renderStroke: (ctx: CanvasRenderingContext2D, color: string, width: number) => void;
 };
 
-/** Photoshop 風レイヤースタイル（光彩・シャドウ・多重境界線）を共通の描画順で適用する。 */
+/**
+ * Photoshop 風レイヤースタイル（光彩・シャドウ・多重境界線）を適用する。
+ * パス構成（順序・シルエット幅・太らせ量）は core の textStylePasses（SVG レンダラーと共有）。
+ */
 function paintTextPasses(object: FabricObject, layer: TextLayer, ctx: CanvasRenderingContext2D, hooks: TextPaintHooks) {
   const scale = deviceScale(object);
-  const strokes = (layer.strokes ?? []).filter((stroke) => stroke.width > 0).sort((a, b) => b.width - a.width);
-  const widest = strokes[0];
-
-  const silhouette = (color: string, extraStroke = 0) => {
-    const width = (widest?.width ?? 0) * 2 + extraStroke;
-    if (width > 0) hooks.renderStroke(ctx, color, width);
-    hooks.renderFill(ctx, color);
-  };
-
-  if (layer.dropShadow?.enabled) {
-    const shadow = layer.dropShadow;
-    ctx.save();
-    ctx.globalAlpha *= shadow.opacity;
-    ctx.shadowColor = shadow.color;
-    ctx.shadowBlur = shadow.blur * scale;
-    ctx.shadowOffsetX = shadow.offsetX * scale;
-    ctx.shadowOffsetY = shadow.offsetY * scale;
-    silhouette(shadow.color);
-    ctx.restore();
+  for (const pass of textStylePasses(layer)) {
+    if (pass.kind === 'shadow' || pass.kind === 'glow') {
+      ctx.save();
+      ctx.globalAlpha *= pass.opacity;
+      ctx.shadowColor = pass.color;
+      ctx.shadowBlur = pass.blur * scale;
+      ctx.shadowOffsetX = pass.kind === 'shadow' ? pass.offsetX * scale : 0;
+      ctx.shadowOffsetY = pass.kind === 'shadow' ? pass.offsetY * scale : 0;
+      if (pass.silhouetteStrokeWidth > 0) hooks.renderStroke(ctx, pass.color, pass.silhouetteStrokeWidth);
+      hooks.renderFill(ctx, pass.color);
+      ctx.restore();
+    } else if (pass.kind === 'stroke') {
+      hooks.renderStroke(ctx, pass.color, pass.width);
+    } else {
+      hooks.renderFill(ctx);
+    }
   }
-
-  if (layer.outerGlow?.enabled) {
-    const glow = layer.outerGlow;
-    ctx.save();
-    ctx.globalAlpha *= glow.opacity;
-    ctx.shadowColor = glow.color;
-    ctx.shadowBlur = Math.max(glow.blur, 0.5) * scale;
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 0;
-    silhouette(glow.color, Math.max(2, glow.blur / 3));
-    ctx.restore();
-  }
-
-  for (const stroke of strokes) hooks.renderStroke(ctx, stroke.color, stroke.width * 2);
-  hooks.renderFill(ctx);
 }
 
 /** 横書きテキスト。Fabric の Textbox にレイヤースタイルの描画パスを重ね、ペアカーニングを送り幅に反映する。 */
@@ -269,47 +285,14 @@ class StyledTextbox extends Textbox {
   }
 }
 
-/** 縦書きテキスト。列＝行（右→左）、字送り＝fontSize+letterSpacing。 */
+/** 縦書きテキスト。グリフ配置は core の verticalTextLayout（SVG レンダラーと共有）。 */
 class VerticalText extends FabricObject {
   studioLayer!: TextLayer;
   text = '';
 
-  private charLayout() {
-    const layer = this.studioLayer;
-    const columns = layer.text.split('\n');
-    const columnAdvance = layer.fontSize * layer.lineHeight;
-    const align = layer.verticalAlign ?? 'top';
-    const kernAt = (globalIndex: number) => layer.kerning?.[String(globalIndex)] ?? 0;
-    const chars: Array<{ char: string; x: number; y: number; size: number }> = [];
-    let globalBase = 0;
-    columns.forEach((column, columnIndex) => {
-      const glyphs = Array.from(column);
-      const sizes = glyphs.map((_, charIndex) => layer.charSizes?.[String(globalBase + charIndex)] ?? layer.fontSize);
-      const advances = sizes.map((size) => size + layer.letterSpacing);
-      const gaps = glyphs.map((_, charIndex) => (charIndex === 0 ? 0 : kernAt(globalBase + charIndex - 1)));
-      const contentHeight = glyphs.length
-        ? advances.reduce((sum, value) => sum + value, 0) + gaps.reduce((sum, value) => sum + value, 0)
-        : layer.fontSize + layer.letterSpacing;
-      const startY = align === 'center'
-        ? (this.height - contentHeight) / 2
-        : align === 'bottom'
-          ? this.height - contentHeight
-          : 0;
-      const centerX = this.width - columnAdvance * columnIndex - columnAdvance / 2;
-      let cursorY = startY;
-      glyphs.forEach((char, charIndex) => {
-        cursorY += gaps[charIndex]!;
-        chars.push({ char, x: centerX, y: cursorY + advances[charIndex]! / 2, size: sizes[charIndex]! });
-        cursorY += advances[charIndex]!;
-      });
-      globalBase += glyphs.length + 1;
-    });
-    return chars;
-  }
-
   _render(ctx: CanvasRenderingContext2D) {
     const layer = this.studioLayer;
-    const chars = this.charLayout();
+    const chars = verticalTextLayout(layer, this.width, this.height);
     ctx.save();
     ctx.translate(-this.width / 2, -this.height / 2);
     ctx.font = `${layer.fontWeight} ${layer.fontSize}px ${canvasFontFamily(layer.fontFamily)}`;
@@ -386,6 +369,9 @@ async function objectFromLayer(layer: Layer): Promise<StudioObject> {
       vertical.text = layer.text;
       object = vertical;
     } else {
+      // 光彩・シャドウはオブジェクト境界の外に描くためキャッシュ不可。無装飾テキストは
+      // fabric 既定のビットマップキャッシュを活かしてドラッグ中の再描画を軽くする。
+      const paintsOutsideBounds = Boolean(layer.strokes?.length || layer.outerGlow?.enabled || layer.dropShadow?.enabled);
       const textbox = new StyledTextbox(layer.text, {
         ...baseOptions(layer),
         width: layer.width,
@@ -397,7 +383,7 @@ async function objectFromLayer(layer: Layer): Promise<StudioObject> {
         textAlign: layer.textAlign,
         fill: layer.fill,
         splitByGrapheme: true,
-        objectCaching: false,
+        objectCaching: !paintsOutsideBounds,
       }) as StyledTextbox & StudioObject;
       textbox.editable = !layer.locked;
       textbox.studioLayer = layer;
@@ -445,18 +431,14 @@ async function objectFromLayer(layer: Layer): Promise<StudioObject> {
       strokeLineJoin: 'round',
     }) as StudioObject;
   } else {
-    const element = await loadAssetImage(layer.assetId);
-    const image = new FabricImage(element, {
+    const source = await adjustedImageSource(layer);
+    const width = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+    const height = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+    object = new FabricImage(source, {
       ...baseOptions(layer),
-      scaleX: layer.width / Math.max(1, element.naturalWidth),
-      scaleY: layer.height / Math.max(1, element.naturalHeight),
-    });
-    if (hasImageAdjustments(layer.adjustments)) {
-      // 書き出し（SVG feColorMatrix）と同じ行列を適用して WYSIWYG を保つ
-      image.filters = [new filters.ColorMatrix({ matrix: imageAdjustmentsMatrix(layer.adjustments!) })];
-      image.applyFilters();
-    }
-    object = image as StudioObject;
+      scaleX: layer.width / Math.max(1, width),
+      scaleY: layer.height / Math.max(1, height),
+    }) as StudioObject;
   }
   object.layerId = layer.id;
   return object;
@@ -520,12 +502,8 @@ async function attachClipMasks(page: DesignPage, objects: Array<StudioObject | u
     const layer = page.layers[id];
     const object = objects[index];
     if (!layer?.clipToBelow || !object) return;
-    for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-      const baseLayer = page.layers[page.layerOrder[cursor]!];
-      if (!baseLayer || baseLayer.clipToBelow) continue;
-      object.clipPath = await clipObjectFor(baseLayer);
-      return;
-    }
+    const base = clipBaseFor(page, id);
+    if (base) object.clipPath = await clipObjectFor(base);
   }));
 }
 
@@ -550,15 +528,15 @@ function patchFromObject(object: StudioObject, layer: Layer): Record<string, unk
   };
   if (layer.type === 'text') {
     patch.text = (object as unknown as { text?: string }).text ?? layer.text;
-    patch.fontSize = Math.max(6, layer.fontSize * scaleY);
+    patch.fontSize = clamp(layer.fontSize * scaleY, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max);
     patch.width = Math.max(1, object.width * scaleX);
     if (scaleY !== 1 && layer.charSizes) {
       patch.charSizes = Object.fromEntries(Object.entries(layer.charSizes)
-        .map(([key, value]) => [key, Math.min(1000, Math.max(6, value * scaleY))]));
+        .map(([key, value]) => [key, clamp(value * scaleY, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max)]));
     }
     if (scaleY !== 1 && layer.kerning) {
       patch.kerning = Object.fromEntries(Object.entries(layer.kerning)
-        .map(([key, value]) => [key, Math.min(400, Math.max(-200, value * scaleY))]));
+        .map(([key, value]) => [key, clamp(value * scaleY, TEXT_LIMITS.kerning.min, TEXT_LIMITS.kerning.max)]));
     }
     const styled = object as unknown as { studioKernDirty?: boolean; studioSizesDirty?: boolean; studioLayer?: TextLayer };
     if (styled.studioKernDirty) {
@@ -721,7 +699,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
       const dragDistance = Math.hypot(event.e.clientX - draft.startClientX, event.e.clientY - draft.startClientY);
       const isShape = draft.tool === 'shape';
       if (dragDistance < 5) {
-        const size = isShape ? defaultShapeSize(draft.shapeKind) : defaultLayerSize(draft.tool);
+        const size = defaultLayerSize(draft.tool, draft.shapeKind);
         void addLayer(draft.tool, {
           x: draft.startX - size.width / 2,
           y: draft.startY - size.height / 2,
@@ -777,7 +755,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
             if (graphemes[index] === '\n') continue;
             const key = String(index);
             const current = charSizes[key] ?? layer.fontSize;
-            const next = Math.min(1000, Math.max(6, current + delta));
+            const next = clamp(current + delta, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max);
             if (next === layer.fontSize) delete charSizes[key];
             else charSizes[key] = next;
           }
@@ -786,6 +764,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
           (active as unknown as { styles: unknown }).styles = fabricStylesFromCharSizes(active.studioLayer) ?? {};
           active.initDimensions();
           active.setCoords();
+          active.dirty = true; // studioLayer 直接変更はビットマップキャッシュを無効化しないため
           canvas.requestRenderAll();
         }
         return;
@@ -802,7 +781,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
         * (event.key === 'ArrowRight' ? 1 : -1);
       const key = String(caret - 1);
       const kerning = { ...(layer.kerning ?? {}) };
-      const next = Math.min(400, Math.max(-200, (kerning[key] ?? 0) + step));
+      const next = clamp((kerning[key] ?? 0) + step, TEXT_LIMITS.kerning.min, TEXT_LIMITS.kerning.max);
       if (next === 0) delete kerning[key];
       else kerning[key] = next;
       active.studioLayer = { ...layer, kerning };
@@ -810,6 +789,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
       if (!active.charSpacing) active.charSpacing = 0.0001; // 1文字ずつ描画させる
       active.initDimensions();
       active.setCoords();
+      active.dirty = true; // studioLayer 直接変更はビットマップキャッシュを無効化しないため
       canvas.requestRenderAll();
     };
     window.addEventListener('keydown', onEditingKeyDown, true);

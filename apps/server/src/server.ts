@@ -268,7 +268,17 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
       const page = query.pageId ? current.document.pages.find((candidate) => candidate.id === query.pageId) : current.document.pages[0];
       if (!page) throw new ApiError(404, 'NOT_FOUND', `Page not found: ${query.pageId}`);
-      const svg = await renderDocumentToSvg(current.document, (assetId) => assetStore.dataUrl(assetId), page.id);
+      // 同一アセットが複数回参照される（クリップマスク＋本体、共有アセット）ため、書き出し1回分だけメモ化する
+      const dataUrlCache = new Map<string, Promise<string>>();
+      const resolveAsset = (assetId: string) => {
+        let cached = dataUrlCache.get(assetId);
+        if (!cached) {
+          cached = assetStore.dataUrl(assetId);
+          dataUrlCache.set(assetId, cached);
+        }
+        return cached;
+      };
+      const svg = await renderDocumentToSvg(current.document, resolveAsset, page.id);
       if (query.format === 'svg') {
         reply.type('image/svg+xml; charset=utf-8');
         reply.header('Content-Disposition', attachmentHeader(safeName, 'svg'));

@@ -1,10 +1,6 @@
 /** ネイティブ EyeDropper API（Chrome / Edge）の最小型定義 */
 type NativeEyeDropper = { open: () => Promise<{ sRGBHex: string }> };
 
-export function hasNativeEyeDropper(): boolean {
-  return typeof (window as { EyeDropper?: unknown }).EyeDropper === 'function';
-}
-
 /**
  * 画面上の色を1色拾う。ネイティブの EyeDropper API があればそれを（画面全体から拾える）、
  * 無い環境（Safari / Firefox）では編集キャンバスのピクセルをサンプリングする。

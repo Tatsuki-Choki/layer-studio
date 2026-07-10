@@ -58,6 +58,17 @@ function arrowPoints(width: number, height: number): Point[] {
   ];
 }
 
+/**
+ * グラデーション角度（度）→ 単位正方形上の始点・終点座標。
+ * レンダラー（SVG linearGradient）と fabric キャンバスの唯一のソース。
+ */
+export function gradientCoords(angle: number): { x1: number; y1: number; x2: number; y2: number } {
+  const radians = (angle * Math.PI) / 180;
+  const dx = Math.cos(radians) / 2;
+  const dy = Math.sin(radians) / 2;
+  return { x1: 0.5 - dx, y1: 0.5 - dy, x2: 0.5 + dx, y2: 0.5 + dy };
+}
+
 /** shape レイヤーの塗り輪郭を width×height のローカル座標で返す。レンダラーと fabric キャンバスの唯一のソース。 */
 export function shapePoints(
   shape: ShapeKind,
