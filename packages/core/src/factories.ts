@@ -1,0 +1,117 @@
+import type { DocumentV1, Layer, LayerType } from './types.js';
+
+const randomUUID = () => globalThis.crypto.randomUUID();
+
+type CreateDocumentOptions = {
+  id?: string;
+  name?: string;
+  width?: number;
+  height?: number;
+  background?: string;
+  now?: string;
+};
+
+export function createDocument(options: CreateDocumentOptions = {}): DocumentV1 {
+  const now = options.now ?? new Date().toISOString();
+  return {
+    schemaVersion: 1,
+    id: options.id ?? randomUUID(),
+    name: options.name ?? '無題のデザイン',
+    canvas: {
+      width: options.width ?? 1080,
+      height: options.height ?? 1080,
+      background: options.background ?? '#fffdf8',
+    },
+    layerOrder: [],
+    layers: {},
+    assets: {},
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+type LayerByType<T extends LayerType> = Extract<Layer, { type: T }>;
+type CreateLayerOptions<T extends LayerType> = Partial<Omit<LayerByType<T>, 'id' | 'type'>> & { id?: string; name?: string };
+
+export function createLayer<T extends LayerType>(type: T, options: CreateLayerOptions<T> = {}): LayerByType<T> {
+  const id = options.id ?? randomUUID();
+  const common = {
+    id,
+    name: options.name ?? ({
+      text: 'テキスト',
+      rectangle: '長方形',
+      ellipse: '楕円',
+      line: '線',
+      image: '画像',
+    } satisfies Record<LayerType, string>)[type],
+    visible: options.visible ?? true,
+    locked: options.locked ?? false,
+    opacity: options.opacity ?? 1,
+    x: options.x ?? 120,
+    y: options.y ?? 120,
+    width: options.width ?? 360,
+    height: options.height ?? 180,
+    rotation: options.rotation ?? 0,
+  };
+
+  switch (type) {
+    case 'text':
+      return {
+        ...common,
+        text: 'テキストを入力',
+        fontFamily: 'Noto Sans JP',
+        fontSize: 64,
+        fontWeight: 700,
+        lineHeight: 1.25,
+        letterSpacing: 0,
+        textAlign: 'left',
+        fill: '#17181a',
+        ...options,
+        id,
+        type,
+      } as LayerByType<T>;
+    case 'rectangle':
+      return {
+        ...common,
+        fill: '#5b7cfa',
+        stroke: '#4b63c8',
+        strokeWidth: 0,
+        cornerRadius: 32,
+        ...options,
+        id,
+        type,
+      } as LayerByType<T>;
+    case 'ellipse':
+      return {
+        ...common,
+        fill: '#ffb35c',
+        stroke: '#cf8130',
+        strokeWidth: 0,
+        ...options,
+        id,
+        type,
+      } as LayerByType<T>;
+    case 'line':
+      return {
+        ...common,
+        height: options.height ?? 1,
+        stroke: '#17181a',
+        strokeWidth: 8,
+        ...options,
+        id,
+        type,
+      } as LayerByType<T>;
+    case 'image':
+      if (!('assetId' in options) || typeof options.assetId !== 'string') {
+        throw new Error('assetId is required for image layers');
+      }
+      return {
+        ...common,
+        preserveAspectRatio: true,
+        ...options,
+        id,
+        type,
+        assetId: options.assetId,
+      } as LayerByType<T>;
+  }
+}

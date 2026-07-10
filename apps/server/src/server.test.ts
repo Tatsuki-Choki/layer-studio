@@ -1,0 +1,209 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import sharp from 'sharp';
+import WebSocket from 'ws';
+import { createLayer, type CommandBatch, type DocumentEnvelope } from '@layer-studio/core';
+import { buildServer } from './server.js';
+
+type TestContext = {
+  app: Awaited<ReturnType<typeof buildServer>>;
+  directory: string;
+  baseUrl: string;
+};
+
+let context: TestContext;
+
+async function start(directory: string): Promise<TestContext> {
+  const app = await buildServer({
+    databasePath: join(directory, 'studio.sqlite'),
+    assetsDir: join(directory, 'assets'),
+    webRoot: false,
+  });
+  await app.listen({ host: '127.0.0.1', port: 0 });
+  const address = app.server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing server address');
+  return { app, directory, baseUrl: `http://127.0.0.1:${address.port}` };
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<{ response: Response; body: T }> {
+  const response = await fetch(`${context.baseUrl}/api/v1${path}`, {
+    ...init,
+    headers: {
+      ...(init?.body instanceof FormData ? {} : { 'content-type': 'application/json' }),
+      ...init?.headers,
+    },
+  });
+  const body = await response.json() as T;
+  return { response, body };
+}
+
+async function createDocument(): Promise<DocumentEnvelope> {
+  const { response, body } = await request<DocumentEnvelope>('/documents', {
+    method: 'POST',
+    body: JSON.stringify({ name: '母の日テスト', width: 640, height: 480 }),
+  });
+  expect(response.status).toBe(201);
+  return body;
+}
+
+beforeEach(async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'layer-studio-server-'));
+  context = await start(directory);
+});
+
+afterEach(async () => {
+  await context.app.close();
+  await rm(context.directory, { recursive: true, force: true });
+});
+
+describe('Layer Studio API', () => {
+  it('applies idempotent commands, rejects stale revisions, and restores history', async () => {
+    const created = await createDocument();
+    const layer = createLayer('text', { text: 'APIから追加' });
+    const batch: CommandBatch = {
+      commandId: randomUUID(),
+      clientId: randomUUID(),
+      baseRevision: 0,
+      commands: [{ type: 'layer.create', layer }],
+    };
+
+    const first = await request<DocumentEnvelope>(`/documents/${created.document.id}/commands`, {
+      method: 'POST', body: JSON.stringify(batch),
+    });
+    expect(first.response.status).toBe(200);
+    expect(first.body.revision).toBe(1);
+    expect(first.body.document.layerOrder).toEqual([layer.id]);
+
+    const replay = await request<DocumentEnvelope>(`/documents/${created.document.id}/commands`, {
+      method: 'POST', body: JSON.stringify(batch),
+    });
+    expect(replay.body).toEqual(first.body);
+
+    const stale = await request<{ error: { code: string; currentRevision: number } }>(`/documents/${created.document.id}/commands`, {
+      method: 'POST',
+      body: JSON.stringify({ ...batch, commandId: randomUUID() }),
+    });
+    expect(stale.response.status).toBe(409);
+    expect(stale.body.error).toMatchObject({ code: 'REVISION_CONFLICT', currentRevision: 1 });
+
+    const undone = await request<DocumentEnvelope>(`/documents/${created.document.id}/history/undo`, {
+      method: 'POST', body: JSON.stringify({ baseRevision: 1, clientId: randomUUID() }),
+    });
+    expect(undone.body.revision).toBe(2);
+    expect(undone.body.document.layerOrder).toEqual([]);
+
+    const redone = await request<DocumentEnvelope>(`/documents/${created.document.id}/history/redo`, {
+      method: 'POST', body: JSON.stringify({ baseRevision: 2, clientId: randomUUID() }),
+    });
+    expect(redone.body.revision).toBe(3);
+    expect(redone.body.document.layerOrder).toEqual([layer.id]);
+  });
+
+  it('persists snapshots and history across a restart', async () => {
+    const created = await createDocument();
+    const layer = createLayer('rectangle');
+    await request(`/documents/${created.document.id}/commands`, {
+      method: 'POST',
+      body: JSON.stringify({
+        commandId: randomUUID(), clientId: randomUUID(), baseRevision: 0,
+        commands: [{ type: 'layer.create', layer }],
+      }),
+    });
+
+    await context.app.close();
+    context = await start(context.directory);
+    const loaded = await request<DocumentEnvelope>(`/documents/${created.document.id}`);
+    expect(loaded.body.revision).toBe(1);
+    expect(loaded.body.document.layers[layer.id]).toEqual(layer);
+
+    const undone = await request<DocumentEnvelope>(`/documents/${created.document.id}/history/undo`, {
+      method: 'POST', body: JSON.stringify({ baseRevision: 1 }),
+    });
+    expect(undone.body.document.layerOrder).toEqual([]);
+  });
+
+  it('deduplicates image assets and exports SVG and scaled PNG', async () => {
+    const image = await sharp({ create: { width: 8, height: 6, channels: 4, background: '#4f6df5' } }).png().toBuffer();
+    const upload = async () => {
+      const form = new FormData();
+      form.append('file', new Blob([Uint8Array.from(image).buffer], { type: 'image/png' }), 'sample.png');
+      return request<{ asset: any }>('/assets', { method: 'POST', body: form });
+    };
+    const first = await upload();
+    const second = await upload();
+    expect(first.response.status).toBe(201);
+    expect(second.body.asset.id).toBe(first.body.asset.id);
+
+    const created = await createDocument();
+    const layer = createLayer('image', {
+      assetId: first.body.asset.id,
+      width: 320,
+      height: 240,
+    });
+    const commands: CommandBatch = {
+      commandId: randomUUID(), clientId: randomUUID(), baseRevision: 0,
+      commands: [
+        { type: 'asset.attach', asset: first.body.asset },
+        { type: 'layer.create', layer },
+      ],
+    };
+    const changed = await request(`/documents/${created.document.id}/commands`, {
+      method: 'POST', body: JSON.stringify(commands),
+    });
+    expect(changed.response.status).toBe(200);
+
+    const svg = await fetch(`${context.baseUrl}/api/v1/documents/${created.document.id}/export?format=svg`);
+    expect(svg.headers.get('content-type')).toContain('image/svg+xml');
+    expect(await svg.text()).toContain('data:image/png;base64');
+
+    const png = await fetch(`${context.baseUrl}/api/v1/documents/${created.document.id}/export?format=png&scale=2`);
+    const metadata = await sharp(Buffer.from(await png.arrayBuffer())).metadata();
+    expect(metadata).toMatchObject({ width: 1280, height: 960, format: 'png' });
+  });
+
+  it('round-trips a portable JSON project and assigns a new id on collision', async () => {
+    const created = await createDocument();
+    const exported = await fetch(`${context.baseUrl}/api/v1/documents/${created.document.id}/export?format=json`);
+    const form = new FormData();
+    form.append('file', new Blob([await exported.arrayBuffer()], { type: 'application/json' }), 'project.json');
+    const imported = await request<DocumentEnvelope>('/import', { method: 'POST', body: form });
+    expect(imported.response.status).toBe(201);
+    expect(imported.body.document.id).not.toBe(created.document.id);
+    expect(imported.body.document.canvas).toEqual(created.document.canvas);
+  });
+
+  it('broadcasts snapshots and commits over WebSocket', async () => {
+    const created = await createDocument();
+    const socket = new WebSocket(context.baseUrl.replace('http', 'ws') + `/api/v1/documents/${created.document.id}/events`);
+    const nextMessage = () => new Promise<any>((resolvePromise, reject) => {
+      socket.once('message', (data) => resolvePromise(JSON.parse(String(data))));
+      socket.once('error', reject);
+    });
+    const snapshot = await nextMessage();
+    expect(snapshot).toMatchObject({ type: 'snapshot', revision: 0 });
+
+    const commitPromise = nextMessage();
+    const layer = createLayer('ellipse');
+    await request(`/documents/${created.document.id}/commands`, {
+      method: 'POST',
+      body: JSON.stringify({
+        commandId: randomUUID(), clientId: randomUUID(), baseRevision: 0,
+        commands: [{ type: 'layer.create', layer }],
+      }),
+    });
+    const commit = await commitPromise;
+    expect(commit).toMatchObject({ type: 'commit', revision: 1 });
+    socket.close();
+  });
+
+  it('rejects non-local browser origins', async () => {
+    const response = await context.app.inject({
+      method: 'GET', url: '/api/v1/documents', headers: { origin: 'https://evil.example' },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error.code).toBe('ORIGIN_NOT_ALLOWED');
+  });
+});

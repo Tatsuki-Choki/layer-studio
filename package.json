@@ -1,0 +1,34 @@
+{
+  "name": "layer-studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.13.1",
+  "scripts": {
+    "dev": "concurrently -k -n server,web -c blue,magenta \"pnpm --filter @layer-studio/server dev\" \"pnpm --filter @layer-studio/web dev\"",
+    "build": "pnpm -r --if-present build",
+    "start": "pnpm --filter @layer-studio/server start",
+    "layerctl": "pnpm --filter @layer-studio/cli layerctl",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "lint": "pnpm -r --if-present lint",
+    "test": "pnpm -r --if-present test",
+    "test:e2e": "pnpm --filter @layer-studio/web test:e2e"
+  },
+  "dependencies": {
+    "@layer-studio/cli": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "concurrently": "^9.2.0",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "better-sqlite3",
+      "esbuild",
+      "sharp"
+    ]
+  }
+}
