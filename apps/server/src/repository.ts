@@ -129,6 +129,11 @@ export class StudioRepository {
     return envelope(row);
   }
 
+  deleteDocument(id: string): void {
+    const result = this.database.prepare('DELETE FROM documents WHERE id = ?').run(id);
+    if (result.changes === 0) throw new ApiError(404, 'NOT_FOUND', `Document not found: ${id}`);
+  }
+
   private getDocumentRow(id: string): DocumentRow {
     const row = this.database.prepare(`
       SELECT id, revision, history_cursor, snapshot_json FROM documents WHERE id = ?

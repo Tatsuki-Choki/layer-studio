@@ -53,9 +53,50 @@ const historyBodySchema = z.object({
   commandId: uuidSchema.optional(),
 });
 
+/* ---- 被写体切り抜き（RMBG-1.4・サーバー内推論、モデルは初回のみ取得しキャッシュ） ---- */
+
+let rmbgSession: Promise<{ model: any; processor: any; RawImage: any }> | undefined;
+
+async function loadRmbg() {
+  rmbgSession ??= (async () => {
+    const { AutoModel, AutoProcessor, RawImage } = await import('@huggingface/transformers');
+    // 注意: q8 量子化は RMBG-1.4 のマスクを破壊するため fp32 を使う
+    const model = await AutoModel.from_pretrained('briaai/RMBG-1.4', {
+      config: { model_type: 'custom' } as never,
+      dtype: 'fp32',
+    });
+    const processor = await AutoProcessor.from_pretrained('briaai/RMBG-1.4', {
+      config: {
+        do_normalize: true,
+        do_pad: false,
+        do_rescale: true,
+        do_resize: true,
+        image_mean: [0.5, 0.5, 0.5],
+        image_std: [1, 1, 1],
+        feature_extractor_type: 'ImageFeatureExtractor',
+        resample: 2,
+        rescale_factor: 0.00392156862745098,
+        size: { width: 1024, height: 1024 },
+      } as never,
+    });
+    return { model, processor, RawImage };
+  })();
+  return rmbgSession;
+}
+
+async function removeBackgroundMask(filePath: string): Promise<{ data: Uint8Array; width: number; height: number }> {
+  const { model, processor, RawImage } = await loadRmbg();
+  const image = await RawImage.read(filePath);
+  const { pixel_values } = await processor(image);
+  const { output } = await model({ input: pixel_values });
+  const maskImage = await RawImage.fromTensor(output[0].mul(255).to('uint8'));
+  return { data: maskImage.data as Uint8Array, width: maskImage.width, height: maskImage.height };
+}
+
 const exportQuerySchema = z.object({
   format: z.enum(['json', 'svg', 'png']).default('json'),
   scale: z.coerce.number().int().refine((value) => value === 1 || value === 2).default(1),
+  pageId: uuidSchema.optional(),
 });
 
 const OPEN_SOCKET = 1;
@@ -89,7 +130,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
       reply.header('Access-Control-Allow-Origin', origin);
       reply.header('Vary', 'Origin');
       reply.header('Access-Control-Allow-Headers', 'Content-Type');
-      reply.header('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      reply.header('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
     }
   });
 
@@ -111,6 +152,14 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
   app.get<{ Params: { id: string } }>('/api/v1/documents/:id', async (request) => {
     const id = uuidSchema.parse(request.params.id);
     return repository.getDocument(id);
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/v1/documents/:id', async (request, reply) => {
+    const id = uuidSchema.parse(request.params.id);
+    repository.deleteDocument(id);
+    for (const socket of sockets.get(id) ?? []) socket.close(1000, 'Document deleted');
+    sockets.delete(id);
+    return reply.code(204).send();
   });
 
   app.post<{ Params: { id: string } }>('/api/v1/documents/:id/commands', async (request) => {
@@ -159,6 +208,29 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     return reply.send(await readFile(asset.filePath));
   });
 
+  app.post<{ Params: { id: string } }>('/api/v1/assets/:id/cutout', async (request, reply) => {
+    const id = uuidSchema.parse(request.params.id);
+    const source = assetStore.get(id);
+    const mask = await removeBackgroundMask(source.filePath);
+    const { data, info } = await sharp(source.filePath)
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    // sharp は 1ch raw をリサイズ時に 3ch へ広げるため、明示的に 1ch へ戻す
+    const maskBuffer = await sharp(mask.data, { raw: { width: mask.width, height: mask.height, channels: 1 } })
+      .resize(info.width, info.height, { fit: 'fill' })
+      .extractChannel(0)
+      .raw()
+      .toBuffer();
+    const composited = await sharp(data, { raw: { width: info.width, height: info.height, channels: 3 } })
+      .joinChannel(maskBuffer, { raw: { width: info.width, height: info.height, channels: 1 } })
+      .png()
+      .toBuffer();
+    const baseName = basename(source.name, extname(source.name));
+    const asset = await assetStore.save(composited, `${baseName}-cutout.png`);
+    return reply.code(201).send({ asset });
+  });
+
   app.post('/api/v1/import', async (request, reply) => {
     let result: DocumentEnvelope;
     if (request.isMultipart()) {
@@ -194,15 +266,17 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
         return reply.send(JSON.stringify(bundle, null, 2));
       }
 
-      const svg = await renderDocumentToSvg(current.document, (assetId) => assetStore.dataUrl(assetId));
+      const page = query.pageId ? current.document.pages.find((candidate) => candidate.id === query.pageId) : current.document.pages[0];
+      if (!page) throw new ApiError(404, 'NOT_FOUND', `Page not found: ${query.pageId}`);
+      const svg = await renderDocumentToSvg(current.document, (assetId) => assetStore.dataUrl(assetId), page.id);
       if (query.format === 'svg') {
         reply.type('image/svg+xml; charset=utf-8');
         reply.header('Content-Disposition', attachmentHeader(safeName, 'svg'));
         return reply.send(svg);
       }
 
-      const width = Math.round(current.document.canvas.width * query.scale);
-      const height = Math.round(current.document.canvas.height * query.scale);
+      const width = Math.round(page.canvas.width * query.scale);
+      const height = Math.round(page.canvas.height * query.scale);
       if (width > 32_768 || height > 32_768) {
         throw new ApiError(400, 'BAD_REQUEST', 'Scaled PNG dimensions must not exceed 32768 px');
       }
@@ -345,12 +419,10 @@ async function importProject(
 
   document.assets = {};
   for (const [oldId, saved] of idMap) document.assets[saved.id] = saved;
-  for (const layer of Object.values(document.layers)) {
-    if (layer.type === 'image') {
-      const saved = idMap.get(layer.assetId);
-      if (!saved) throw new ApiError(400, 'BAD_REQUEST', `Missing image asset: ${layer.assetId}`);
-      layer.assetId = saved.id;
-    }
+  for (const page of document.pages) for (const layer of Object.values(page.layers)) if (layer.type === 'image') {
+    const saved = idMap.get(layer.assetId);
+    if (!saved) throw new ApiError(400, 'BAD_REQUEST', `Missing image asset: ${layer.assetId}`);
+    layer.assetId = saved.id;
   }
 
   let parsed = validateDocument(document);
@@ -382,8 +454,8 @@ async function importImage(
     width: asset.width,
     height: asset.height,
   });
-  document.layers[layer.id] = layer;
-  document.layerOrder.push(layer.id);
+  document.pages[0]!.layers[layer.id] = layer;
+  document.pages[0]!.layerOrder.push(layer.id);
   return repository.createDocument(validateDocument(document));
 }
 
@@ -394,7 +466,7 @@ async function exportProject(document: DocumentV1, store: AssetStore): Promise<P
   }
   return projectBundleSchema.parse({
     format: 'layer-studio-project',
-    version: 1,
+    version: 2,
     document,
     assetData,
   });

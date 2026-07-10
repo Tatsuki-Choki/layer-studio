@@ -14,16 +14,20 @@ type CreateDocumentOptions = {
 export function createDocument(options: CreateDocumentOptions = {}): DocumentV1 {
   const now = options.now ?? new Date().toISOString();
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     id: options.id ?? randomUUID(),
     name: options.name ?? '無題のデザイン',
-    canvas: {
-      width: options.width ?? 1080,
-      height: options.height ?? 1080,
-      background: options.background ?? '#fffdf8',
-    },
-    layerOrder: [],
-    layers: {},
+    pages: [{
+      id: randomUUID(),
+      name: 'ページ 1',
+      canvas: {
+        width: options.width ?? 1080,
+        height: options.height ?? 1080,
+        background: options.background ?? '#fffdf8',
+      },
+      layerOrder: [],
+      layers: {},
+    }],
     assets: {},
     createdAt: now,
     updatedAt: now,
@@ -43,6 +47,7 @@ export function createLayer<T extends LayerType>(type: T, options: CreateLayerOp
       ellipse: '楕円',
       line: '線',
       image: '画像',
+      shape: '図形',
     } satisfies Record<LayerType, string>)[type],
     visible: options.visible ?? true,
     locked: options.locked ?? false,
@@ -112,6 +117,20 @@ export function createLayer<T extends LayerType>(type: T, options: CreateLayerOp
         id,
         type,
         assetId: options.assetId,
+      } as LayerByType<T>;
+    case 'shape':
+      if (!('shape' in options) || typeof options.shape !== 'string') {
+        throw new Error('shape is required for shape layers');
+      }
+      return {
+        ...common,
+        fill: '#5b7cfa',
+        stroke: '#4b63c8',
+        strokeWidth: 0,
+        ...options,
+        id,
+        type,
+        shape: options.shape,
       } as LayerByType<T>;
   }
 }

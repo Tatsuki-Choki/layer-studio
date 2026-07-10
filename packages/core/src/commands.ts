@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { assetRefSchema, documentSchema, layerSchema, uuidSchema, type DocumentV1, type Layer } from './types.js';
+import { assetRefSchema, documentSchema, layerSchema, pageSchema, uuidSchema, type DesignPage, type DocumentV1, type Layer } from './types.js';
 
 export const alignmentModeSchema = z.enum([
   'left',
@@ -15,6 +15,7 @@ export const alignmentModeSchema = z.enum([
 const editorCommandUnionSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('document.patch'),
+    pageId: uuidSchema.optional(),
     patch: z.object({
       name: z.string().trim().min(1).max(160).optional(),
       canvas: z.object({
@@ -30,35 +31,44 @@ const editorCommandUnionSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('layer.create'),
+    pageId: uuidSchema.optional(),
     layer: layerSchema,
     index: z.number().int().min(0).optional(),
   }),
   z.object({
     type: z.literal('layer.patch'),
+    pageId: uuidSchema.optional(),
     layerId: uuidSchema,
     patch: z.record(z.unknown()),
   }),
   z.object({
     type: z.literal('layer.delete'),
+    pageId: uuidSchema.optional(),
     layerIds: z.array(uuidSchema).min(1),
   }),
   z.object({
     type: z.literal('layer.duplicate'),
+    pageId: uuidSchema.optional(),
     layerIds: z.array(uuidSchema).min(1),
     newIds: z.array(uuidSchema).min(1),
     offset: z.number().finite().default(20),
   }),
   z.object({
     type: z.literal('layer.reorder'),
+    pageId: uuidSchema.optional(),
     layerIds: z.array(uuidSchema).min(1),
     toIndex: z.number().int().min(0),
   }),
   z.object({
     type: z.literal('layer.align'),
+    pageId: uuidSchema.optional(),
     layerIds: z.array(uuidSchema).min(1),
     mode: alignmentModeSchema,
     relativeTo: z.enum(['selection', 'canvas']).default('selection'),
   }),
+  z.object({ type: z.literal('page.create'), page: pageSchema, index: z.number().int().min(0).optional() }),
+  z.object({ type: z.literal('page.delete'), pageId: uuidSchema }),
+  z.object({ type: z.literal('page.reorder'), pageId: uuidSchema, toIndex: z.number().int().min(0) }),
 ]);
 
 export const editorCommandSchema = editorCommandUnionSchema.superRefine((value, context) => {
@@ -101,8 +111,14 @@ function cloneDocument(document: DocumentV1): DocumentV1 {
   return structuredClone(document);
 }
 
-function requireLayer(document: DocumentV1, id: string): Layer {
-  const layer = document.layers[id];
+function commandPage(document: DocumentV1, pageId?: string): DesignPage {
+  const page = pageId ? document.pages.find((candidate) => candidate.id === pageId) : document.pages[0];
+  if (!page) throw new DomainError(`Page not found: ${pageId ?? 'first'}`, 'NOT_FOUND');
+  return page;
+}
+
+function requireLayer(page: DesignPage, id: string): Layer {
+  const layer = page.layers[id];
   if (!layer) {
     throw new DomainError(`Layer not found: ${id}`, 'NOT_FOUND');
   }
@@ -115,27 +131,26 @@ function assertUnlocked(layer: Layer, operation: string): void {
   }
 }
 
+function assertPageInvariants(document: DocumentV1, page: DesignPage): void {
+  const order = page.layerOrder;
+  if (new Set(order).size !== order.length) throw new DomainError('layerOrder contains duplicates', 'INVARIANT_VIOLATION');
+  const layerIds = Object.keys(page.layers);
+  if (order.length !== layerIds.length || layerIds.some((id) => !order.includes(id))) {
+    throw new DomainError('layerOrder and layers are inconsistent', 'INVARIANT_VIOLATION');
+  }
+  for (const layer of Object.values(page.layers)) {
+    if (layer.type === 'image' && !document.assets[layer.assetId]) throw new DomainError(`Image asset not found: ${layer.assetId}`, 'INVARIANT_VIOLATION');
+  }
+}
+
 function assertInvariants(document: DocumentV1): void {
   const parsed = documentSchema.safeParse(document);
   if (!parsed.success) {
     throw new DomainError(parsed.error.issues[0]?.message ?? 'Invalid document', 'INVARIANT_VIOLATION');
   }
 
-  const order = document.layerOrder;
-  if (new Set(order).size !== order.length) {
-    throw new DomainError('layerOrder contains duplicates', 'INVARIANT_VIOLATION');
-  }
-
-  const layerIds = Object.keys(document.layers);
-  if (order.length !== layerIds.length || layerIds.some((id) => !order.includes(id))) {
-    throw new DomainError('layerOrder and layers are inconsistent', 'INVARIANT_VIOLATION');
-  }
-
-  for (const layer of Object.values(document.layers)) {
-    if (layer.type === 'image' && !document.assets[layer.assetId]) {
-      throw new DomainError(`Image asset not found: ${layer.assetId}`, 'INVARIANT_VIOLATION');
-    }
-  }
+  if (new Set(document.pages.map((page) => page.id)).size !== document.pages.length) throw new DomainError('Page ids must be unique', 'INVARIANT_VIOLATION');
+  document.pages.forEach((page) => assertPageInvariants(document, page));
 }
 
 function boundsOf(layers: Layer[]) {
@@ -146,14 +161,14 @@ function boundsOf(layers: Layer[]) {
   return { left, top, right, bottom, width: right - left, height: bottom - top };
 }
 
-function alignLayers(document: DocumentV1, command: Extract<EditorCommand, { type: 'layer.align' }>): void {
-  const layers = command.layerIds.map((id) => requireLayer(document, id));
+function alignLayers(page: DesignPage, command: Extract<EditorCommand, { type: 'layer.align' }>): void {
+  const layers = command.layerIds.map((id) => requireLayer(page, id));
   layers.forEach((layer) => assertUnlocked(layer, 'aligned'));
   if (layers.length === 0) return;
 
   const selectionBounds = boundsOf(layers);
   const target = command.relativeTo === 'canvas'
-    ? { left: 0, top: 0, right: document.canvas.width, bottom: document.canvas.height, width: document.canvas.width, height: document.canvas.height }
+    ? { left: 0, top: 0, right: page.canvas.width, bottom: page.canvas.height, width: page.canvas.width, height: page.canvas.height }
     : selectionBounds;
 
   switch (command.mode) {
@@ -197,12 +212,15 @@ function alignLayers(document: DocumentV1, command: Extract<EditorCommand, { typ
 }
 
 function applyCommand(document: DocumentV1, command: EditorCommand): void {
+  const page = command.type.startsWith('layer.') || command.type === 'document.patch'
+    ? commandPage(document, 'pageId' in command ? command.pageId : undefined)
+    : undefined;
   switch (command.type) {
     case 'document.patch':
       if (command.patch.name !== undefined) document.name = command.patch.name;
-      if (command.patch.canvas?.width !== undefined) document.canvas.width = command.patch.canvas.width;
-      if (command.patch.canvas?.height !== undefined) document.canvas.height = command.patch.canvas.height;
-      if (command.patch.canvas?.background !== undefined) document.canvas.background = command.patch.canvas.background;
+      if (command.patch.canvas?.width !== undefined) page!.canvas.width = command.patch.canvas.width;
+      if (command.patch.canvas?.height !== undefined) page!.canvas.height = command.patch.canvas.height;
+      if (command.patch.canvas?.background !== undefined) page!.canvas.background = command.patch.canvas.background;
       return;
     case 'asset.attach': {
       const existing = document.assets[command.asset.id];
@@ -213,18 +231,18 @@ function applyCommand(document: DocumentV1, command: EditorCommand): void {
       return;
     }
     case 'layer.create': {
-      if (document.layers[command.layer.id]) {
+      if (page!.layers[command.layer.id]) {
         throw new DomainError(`Layer already exists: ${command.layer.id}`, 'INVALID_COMMAND');
       }
-      document.layers[command.layer.id] = structuredClone(command.layer);
+      page!.layers[command.layer.id] = structuredClone(command.layer);
       const index = command.index === undefined
-        ? document.layerOrder.length
-        : Math.min(command.index, document.layerOrder.length);
-      document.layerOrder.splice(index, 0, command.layer.id);
+        ? page!.layerOrder.length
+        : Math.min(command.index, page!.layerOrder.length);
+      page!.layerOrder.splice(index, 0, command.layer.id);
       return;
     }
     case 'layer.patch': {
-      const layer = requireLayer(document, command.layerId);
+      const layer = requireLayer(page!, command.layerId);
       if (layer.locked) {
         const invalidKey = Object.keys(command.patch).find((key) => !editableWhileLocked.has(key));
         if (invalidKey) assertUnlocked(layer, 'modified');
@@ -237,19 +255,19 @@ function applyCommand(document: DocumentV1, command: EditorCommand): void {
       if (!parsed.success) {
         throw new DomainError(parsed.error.issues[0]?.message ?? 'Invalid layer patch', 'INVALID_COMMAND');
       }
-      document.layers[command.layerId] = parsed.data;
+      page!.layers[command.layerId] = parsed.data;
       return;
     }
     case 'layer.delete':
-      command.layerIds.forEach((id) => assertUnlocked(requireLayer(document, id), 'deleted'));
-      command.layerIds.forEach((id) => { delete document.layers[id]; });
-      document.layerOrder = document.layerOrder.filter((id) => !command.layerIds.includes(id));
+      command.layerIds.forEach((id) => assertUnlocked(requireLayer(page!, id), 'deleted'));
+      command.layerIds.forEach((id) => { delete page!.layers[id]; });
+      page!.layerOrder = page!.layerOrder.filter((id) => !command.layerIds.includes(id));
       return;
     case 'layer.duplicate':
       command.layerIds.forEach((id, index) => {
-        const source = requireLayer(document, id);
+        const source = requireLayer(page!, id);
         const newId = command.newIds[index];
-        if (!newId || document.layers[newId]) {
+        if (!newId || page!.layers[newId]) {
           throw new DomainError(`Invalid duplicate id: ${newId ?? 'missing'}`, 'INVALID_COMMAND');
         }
         const duplicate = structuredClone(source);
@@ -258,23 +276,41 @@ function applyCommand(document: DocumentV1, command: EditorCommand): void {
         duplicate.x += command.offset;
         duplicate.y += command.offset;
         duplicate.locked = false;
-        document.layers[newId] = duplicate;
-        const sourceIndex = document.layerOrder.indexOf(id);
-        document.layerOrder.splice(sourceIndex + 1, 0, newId);
+        page!.layers[newId] = duplicate;
+        const sourceIndex = page!.layerOrder.indexOf(id);
+        page!.layerOrder.splice(sourceIndex + 1, 0, newId);
       });
       return;
     case 'layer.reorder': {
-      command.layerIds.forEach((id) => assertUnlocked(requireLayer(document, id), 'reordered'));
-      const moving = document.layerOrder.filter((id) => command.layerIds.includes(id));
-      const remaining = document.layerOrder.filter((id) => !command.layerIds.includes(id));
+      command.layerIds.forEach((id) => assertUnlocked(requireLayer(page!, id), 'reordered'));
+      const moving = page!.layerOrder.filter((id) => command.layerIds.includes(id));
+      const remaining = page!.layerOrder.filter((id) => !command.layerIds.includes(id));
       const index = Math.min(command.toIndex, remaining.length);
       remaining.splice(index, 0, ...moving);
-      document.layerOrder = remaining;
+      page!.layerOrder = remaining;
       return;
     }
     case 'layer.align':
-      alignLayers(document, command);
+      alignLayers(page!, command);
       return;
+    case 'page.create': {
+      if (document.pages.some((candidate) => candidate.id === command.page.id)) throw new DomainError(`Page already exists: ${command.page.id}`, 'INVALID_COMMAND');
+      const index = command.index === undefined ? document.pages.length : Math.min(command.index, document.pages.length);
+      document.pages.splice(index, 0, structuredClone(command.page));
+      return;
+    }
+    case 'page.delete':
+      if (document.pages.length === 1) throw new DomainError('A document must contain at least one page', 'INVALID_COMMAND');
+      if (!document.pages.some((candidate) => candidate.id === command.pageId)) throw new DomainError(`Page not found: ${command.pageId}`, 'NOT_FOUND');
+      document.pages = document.pages.filter((candidate) => candidate.id !== command.pageId);
+      return;
+    case 'page.reorder': {
+      const index = document.pages.findIndex((candidate) => candidate.id === command.pageId);
+      if (index < 0) throw new DomainError(`Page not found: ${command.pageId}`, 'NOT_FOUND');
+      const [moving] = document.pages.splice(index, 1);
+      document.pages.splice(Math.min(command.toIndex, document.pages.length), 0, moving!);
+      return;
+    }
   }
 }
 
@@ -293,7 +329,20 @@ export function applyCommandBatch(document: DocumentV1, commands: EditorCommand[
 }
 
 export function validateDocument(document: unknown): DocumentV1 {
-  const parsed = documentSchema.parse(document);
+  let candidate = document;
+  if (candidate && typeof candidate === 'object' && (candidate as { schemaVersion?: number }).schemaVersion === 1) {
+    const legacy = candidate as Record<string, unknown>;
+    candidate = {
+      schemaVersion: 2,
+      id: legacy.id,
+      name: legacy.name,
+      pages: [{ id: legacy.id, name: 'ページ 1', canvas: legacy.canvas, layerOrder: legacy.layerOrder, layers: legacy.layers }],
+      assets: legacy.assets,
+      createdAt: legacy.createdAt,
+      updatedAt: legacy.updatedAt,
+    };
+  }
+  const parsed = documentSchema.parse(candidate);
   assertInvariants(parsed);
   return parsed;
 }

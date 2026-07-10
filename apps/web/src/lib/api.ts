@@ -11,7 +11,9 @@ export type DocumentSummary = {
   id: string;
   name: string;
   revision: number;
-  canvas: DocumentV1['canvas'];
+  canvas: DocumentV1['pages'][number]['canvas'];
+  firstPageId: string;
+  pageCount: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -71,7 +73,9 @@ export const studioApi = {
       id: document.id,
       name: document.name,
       revision,
-      canvas: document.canvas,
+      canvas: document.pages[0]!.canvas,
+      firstPageId: document.pages[0]!.id,
+      pageCount: document.pages.length,
       createdAt: document.createdAt,
       updatedAt: document.updatedAt,
     }));
@@ -86,6 +90,11 @@ export const studioApi = {
 
   getDocument(id: string) {
     return request<DocumentEnvelope>(`/documents/${id}`);
+  },
+
+  async deleteDocument(id: string): Promise<void> {
+    const response = await fetch(`${API_ROOT}/documents/${id}`, { method: 'DELETE' });
+    if (!response.ok) throw new ApiError(`削除に失敗しました（${response.status}）`, response.status);
   },
 
   sendCommands(documentId: string, batch: CommandBatch) {
@@ -114,6 +123,11 @@ export const studioApi = {
     return result.asset;
   },
 
+  async cutoutAsset(id: string): Promise<AssetRef> {
+    const result = await request<{ asset: AssetRef }>(`/assets/${id}/cutout`, { method: 'POST', body: '{}' });
+    return result.asset;
+  },
+
   importFile(file: File) {
     const body = new FormData();
     body.append('file', file);
@@ -124,8 +138,9 @@ export const studioApi = {
     return `${API_ROOT}/assets/${assetId}`;
   },
 
-  exportUrl(documentId: string, format: 'json' | 'svg' | 'png', scale = 1) {
-    return `${API_ROOT}/documents/${documentId}/export?format=${format}&scale=${scale}`;
+  exportUrl(documentId: string, format: 'json' | 'svg' | 'png', scale = 1, pageId?: string) {
+    const page = pageId ? `&pageId=${encodeURIComponent(pageId)}` : '';
+    return `${API_ROOT}/documents/${documentId}/export?format=${format}&scale=${scale}${page}`;
   },
 
   subscribe(documentId: string, onEvent: (event: DocumentEvent) => void, onState?: (connected: boolean) => void) {

@@ -1,4 +1,4 @@
-import type { AssetRef, Layer, LayerType } from '@layer-studio/core';
+import type { AssetRef, Layer, LayerType, ShapeKind, TextLayer } from '@layer-studio/core';
 
 export const LAYER_LABELS: Record<LayerType, string> = {
   text: 'テキスト',
@@ -6,11 +6,56 @@ export const LAYER_LABELS: Record<LayerType, string> = {
   ellipse: '楕円',
   line: '線',
   image: '画像',
+  shape: '図形',
 };
+
+export const SHAPE_LABELS: Record<ShapeKind, string> = {
+  triangle: '三角形',
+  diamond: 'ひし形',
+  pentagon: '五角形',
+  hexagon: '六角形',
+  star: '星',
+  arrow: '矢印',
+};
+
+export const FONT_LABELS: Record<TextLayer['fontFamily'], string> = {
+  'Noto Sans JP': 'ゴシック体',
+  'Noto Serif JP': '明朝体',
+};
+
+/**
+ * 保存値(スキーマの fontFamily)を実際に描画へ渡す CSS font-family 値へマップする。
+ * ローカル同梱の可変フォント(*.Variable) → 同名フォールバック → 総称体の順。
+ */
+const CANVAS_FONT_STACKS: Record<TextLayer['fontFamily'], string> = {
+  'Noto Sans JP': '"Noto Sans JP Variable", "Noto Sans JP", sans-serif',
+  'Noto Serif JP': '"Noto Serif JP Variable", "Noto Serif JP", serif',
+};
+
+export function canvasFontFamily(fontFamily: TextLayer['fontFamily']): string {
+  return CANVAS_FONT_STACKS[fontFamily] ?? fontFamily;
+}
+
+/** ツールごとの既定サイズ。ドラッグせずクリックだけした場合、この大きさをクリック位置中心に配置する。 */
+export function defaultLayerSize(type: Exclude<LayerType, 'image'>): { width: number; height: number } {
+  switch (type) {
+    case 'text': return { width: 360, height: 180 };
+    case 'rectangle': return { width: 360, height: 180 };
+    case 'ellipse': return { width: 240, height: 240 };
+    case 'line': return { width: 200, height: 0 };
+    case 'shape': return { width: 200, height: 200 };
+  }
+}
+
+export function defaultShapeSize(shape: ShapeKind): { width: number; height: number } {
+  return shape === 'arrow' ? { width: 240, height: 130 } : { width: 200, height: 200 };
+}
 
 type LayerSeed = Partial<Omit<Layer, 'id' | 'type'>> & {
   id?: string;
   asset?: AssetRef;
+  shape?: ShapeKind | undefined;
+  flipY?: boolean | undefined;
 };
 
 export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
@@ -70,7 +115,7 @@ export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
     case 'line':
       return {
         ...common,
-        height: seed.height ?? 1,
+        height: seed.height ?? 0,
         stroke: '#162034',
         strokeWidth: 8,
         ...seed,
@@ -91,6 +136,17 @@ export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
         type,
       } as Layer;
     }
+    case 'shape':
+      return {
+        ...common,
+        shape: seed.shape ?? 'triangle',
+        fill: '#5d78ff',
+        stroke: '#4d63d8',
+        strokeWidth: 0,
+        ...seed,
+        id,
+        type,
+      } as Layer;
   }
 }
 
@@ -109,7 +165,7 @@ export function readableDate(iso: string) {
 
 export function layerColor(layer: Layer) {
   if (layer.type === 'text') return layer.fill;
-  if (layer.type === 'rectangle' || layer.type === 'ellipse') return layer.fill;
+  if (layer.type === 'rectangle' || layer.type === 'ellipse' || layer.type === 'shape') return layer.fill;
   if (layer.type === 'line') return layer.stroke;
   return '#b7c5dc';
 }

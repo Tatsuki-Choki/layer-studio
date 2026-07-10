@@ -146,21 +146,22 @@ addMutationRevision(documentCommand.command('set')
 const layerCommand = program.command('layer').description('レイヤーを管理');
 layerCommand.command('list').argument('<document>').option('--tree', '背面から前面へ表示').action(async (documentId, options) => {
   const envelope = await currentEnvelope(documentId);
-  const order = options.tree ? envelope.document.layerOrder : [...envelope.document.layerOrder].reverse();
-  const layers = order.map((id, index) => ({ index, ...envelope.document.layers[id] }));
+  const page = envelope.document.pages[0]!;
+  const order = options.tree ? page.layerOrder : [...page.layerOrder].reverse();
+  const layers = order.map((id, index) => ({ index, ...page.layers[id] }));
   output(layers, (value) => value.map((layer: Layer & { index: number }) =>
     `${layer.index}\t${layer.id}\t${layer.type}\t${layer.visible ? 'visible' : 'hidden'}\t${layer.locked ? 'locked' : 'unlocked'}\t${layer.name}`).join('\n'));
 });
 layerCommand.command('show').argument('<document>').argument('<layer>').action(async (documentId, layerId) => {
   const envelope = await currentEnvelope(documentId);
-  const layer = envelope.document.layers[layerId];
+  const layer = envelope.document.pages[0]!.layers[layerId];
   if (!layer) throw new CliApiError(`Layer not found: ${layerId}`, 404, 'NOT_FOUND');
   output(layer);
 });
 
 const addLayer = addMutationRevision(layerCommand.command('add')
   .argument('<document>')
-  .argument('<type>', 'text|rectangle|ellipse|line|image')
+  .argument('<type>', 'text|rectangle|ellipse|line|image|shape')
   .option('--name <name>')
   .option('--x <px>', 'X座標', numberValue)
   .option('--y <px>', 'Y座標', numberValue)
@@ -173,13 +174,17 @@ const addLayer = addMutationRevision(layerCommand.command('add')
   .option('--stroke <color>')
   .option('--stroke-width <px>', '線幅', numberValue)
   .option('--font-size <px>', 'フォントサイズ', numberValue)
+  .option('--flip-y', '線を右上がりで引く（line用）')
+  .option('--shape <kind>', 'triangle|diamond|pentagon|hexagon|star|arrow（shape用）')
+  .option('--point-count <n>', '星の頂点数（shape=star用）', integerValue)
+  .option('--inner-ratio <0..1>', '星の内径比率（shape=star用）', numberValue)
   .option('--file <path>', '画像ファイル'));
 addLayer.action(async (documentId: string, rawType: string, options) => {
-  const allowed: LayerType[] = ['text', 'rectangle', 'ellipse', 'line', 'image'];
+  const allowed: LayerType[] = ['text', 'rectangle', 'ellipse', 'line', 'image', 'shape'];
   if (!allowed.includes(rawType as LayerType)) throw new InvalidArgumentError(`未対応type: ${rawType}`);
   const type = rawType as LayerType;
   const seed: Record<string, unknown> = {};
-  for (const key of ['name', 'x', 'y', 'width', 'height', 'rotation', 'opacity', 'text', 'fill', 'stroke', 'strokeWidth', 'fontSize']) {
+  for (const key of ['name', 'x', 'y', 'width', 'height', 'rotation', 'opacity', 'text', 'fill', 'stroke', 'strokeWidth', 'fontSize', 'flipY', 'pointCount', 'innerRatio']) {
     if (options[key] !== undefined) seed[key] = options[key];
   }
   const commands: EditorCommand[] = [];
@@ -188,6 +193,9 @@ addLayer.action(async (documentId: string, rawType: string, options) => {
     const asset = await client().uploadAsset(resolve(options.file));
     commands.push({ type: 'asset.attach', asset });
     commands.push({ type: 'layer.create', layer: createLayer('image', { ...seed, assetId: asset.id } as any) });
+  } else if (type === 'shape') {
+    if (!options.shape) throw new InvalidArgumentError('shapeには--shapeが必要です');
+    commands.push({ type: 'layer.create', layer: createLayer('shape', { ...seed, shape: options.shape } as any) });
   } else {
     commands.push({ type: 'layer.create', layer: createLayer(type, seed as any) });
   }
@@ -211,10 +219,14 @@ const setLayer = addMutationRevision(layerCommand.command('set')
   .option('--stroke <color>')
   .option('--stroke-width <px>', '線幅', numberValue)
   .option('--font-size <px>', 'フォントサイズ', numberValue)
+  .option('--flip-y <boolean>', '線を右上がりで引く（line用）', booleanValue)
+  .option('--shape <kind>', 'triangle|diamond|pentagon|hexagon|star|arrow（shape用）')
+  .option('--point-count <n>', '星の頂点数（shape=star用）', integerValue)
+  .option('--inner-ratio <0..1>', '星の内径比率（shape=star用）', numberValue)
   .option('--patch <file>', '追加JSON patch。-でstdin'));
 setLayer.action(async (documentId, layerId, options) => {
   const patch: Record<string, unknown> = {};
-  for (const key of ['name', 'x', 'y', 'width', 'height', 'rotation', 'opacity', 'visible', 'locked', 'text', 'fill', 'stroke', 'strokeWidth', 'fontSize']) {
+  for (const key of ['name', 'x', 'y', 'width', 'height', 'rotation', 'opacity', 'visible', 'locked', 'text', 'fill', 'stroke', 'strokeWidth', 'fontSize', 'flipY', 'shape', 'pointCount', 'innerRatio']) {
     if (options[key] !== undefined) patch[key] = options[key];
   }
   if (options.patch) Object.assign(patch, JSON.parse(await readInput(options.patch)));
@@ -234,7 +246,7 @@ addMutationRevision(layerCommand.command('move')
   .option('--front').option('--back').option('--forward').option('--backward'))
   .action(async (documentId, layerIds: string[], options) => {
     const envelope = await currentEnvelope(documentId);
-    const order = envelope.document.layerOrder;
+    const order = envelope.document.pages[0]!.layerOrder;
     const current = Math.min(...layerIds.map((id) => order.indexOf(id)).filter((index) => index >= 0));
     let toIndex = options.index ?? current;
     if (options.front) toIndex = order.length;

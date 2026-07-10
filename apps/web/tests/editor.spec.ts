@@ -10,7 +10,7 @@ const screenshotRoot = '../../../output/playwright';
 test('home, browser editing, persistence, and CLI live sync', async ({ page }) => {
   page.on('pageerror', (error) => console.error(`PAGE ERROR: ${error.message}`));
   await page.goto('/');
-  await expect(page.getByRole('heading', { name: /アイデアを/ })).toBeVisible();
+  await expect(page.getByRole('heading', { name: /何をつくりますか/ })).toBeVisible();
   const squarePreset = page.locator('.preset-card').filter({ hasText: '正方形' }).first();
   await expect(squarePreset).toBeVisible();
   await page.screenshot({ path: `${screenshotRoot}/layer-studio-home.png`, fullPage: true });
@@ -56,4 +56,19 @@ test('dark and reduced-transparency appearance settings', async ({ page }) => {
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect(page.locator('html')).toHaveAttribute('data-reduce-transparency', 'true');
   await page.screenshot({ path: `${screenshotRoot}/layer-studio-home-dark.png`, fullPage: true });
+});
+
+test('adds, duplicates, reorders, and deletes pages', async ({ page }) => {
+  await page.goto('/');
+  await page.locator('.preset-card').filter({ hasText: '正方形' }).first().click();
+  await expect(page.locator('.page-chip')).toHaveCount(1);
+  await page.getByTitle('空白ページを追加').click();
+  await expect(page.locator('.page-chip')).toHaveCount(2);
+  await page.getByTitle('現在のページを複製').click();
+  await expect(page.locator('.page-chip')).toHaveCount(3);
+  await page.locator('.page-chip').nth(2).dragTo(page.locator('.page-chip').first());
+  await expect(page.locator('.page-chip').first()).toHaveClass(/active/);
+  await page.getByTitle('現在のページを削除').click();
+  await expect(page.locator('.page-chip')).toHaveCount(2);
+  await expect(page.getByRole('application', { name: /編集キャンバス/ })).toBeVisible();
 });

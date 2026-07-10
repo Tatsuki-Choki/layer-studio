@@ -149,10 +149,10 @@ const slides: SlideSpec[] = [
 
 async function createSlide(spec: SlideSpec, index: number) {
   const listed = await request<{ documents: DocumentEnvelope[] }>('/documents');
-  const completed = listed.documents.find(({ document }) => document.name === spec.name && document.layerOrder.length > 0);
+  const completed = listed.documents.find(({ document }) => document.name === spec.name && document.pages[0]!.layerOrder.length > 0);
   if (completed) return exportSlide(completed, index);
   const asset = await uploadAsset(resolve(spec.file));
-  const reusable = listed.documents.find(({ document, revision }) => document.name === spec.name && revision === 0 && document.layerOrder.length === 0);
+  const reusable = listed.documents.find(({ document, revision }) => document.name === spec.name && revision === 0 && document.pages[0]!.layerOrder.length === 0);
   const envelope = reusable ?? await request<DocumentEnvelope>('/documents', {
       method: 'POST',
       body: JSON.stringify({ name: spec.name, width: 1080, height: 1080, background: spec.background }),

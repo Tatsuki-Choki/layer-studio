@@ -75,7 +75,7 @@ describe('Layer Studio API', () => {
     });
     expect(first.response.status).toBe(200);
     expect(first.body.revision).toBe(1);
-    expect(first.body.document.layerOrder).toEqual([layer.id]);
+    expect(first.body.document.pages[0]!.layerOrder).toEqual([layer.id]);
 
     const replay = await request<DocumentEnvelope>(`/documents/${created.document.id}/commands`, {
       method: 'POST', body: JSON.stringify(batch),
@@ -93,13 +93,13 @@ describe('Layer Studio API', () => {
       method: 'POST', body: JSON.stringify({ baseRevision: 1, clientId: randomUUID() }),
     });
     expect(undone.body.revision).toBe(2);
-    expect(undone.body.document.layerOrder).toEqual([]);
+    expect(undone.body.document.pages[0]!.layerOrder).toEqual([]);
 
     const redone = await request<DocumentEnvelope>(`/documents/${created.document.id}/history/redo`, {
       method: 'POST', body: JSON.stringify({ baseRevision: 2, clientId: randomUUID() }),
     });
     expect(redone.body.revision).toBe(3);
-    expect(redone.body.document.layerOrder).toEqual([layer.id]);
+    expect(redone.body.document.pages[0]!.layerOrder).toEqual([layer.id]);
   });
 
   it('persists snapshots and history across a restart', async () => {
@@ -117,12 +117,12 @@ describe('Layer Studio API', () => {
     context = await start(context.directory);
     const loaded = await request<DocumentEnvelope>(`/documents/${created.document.id}`);
     expect(loaded.body.revision).toBe(1);
-    expect(loaded.body.document.layers[layer.id]).toEqual(layer);
+    expect(loaded.body.document.pages[0]!.layers[layer.id]).toEqual(layer);
 
     const undone = await request<DocumentEnvelope>(`/documents/${created.document.id}/history/undo`, {
       method: 'POST', body: JSON.stringify({ baseRevision: 1 }),
     });
-    expect(undone.body.document.layerOrder).toEqual([]);
+    expect(undone.body.document.pages[0]!.layerOrder).toEqual([]);
   });
 
   it('deduplicates image assets and exports SVG and scaled PNG', async () => {
@@ -172,7 +172,7 @@ describe('Layer Studio API', () => {
     const imported = await request<DocumentEnvelope>('/import', { method: 'POST', body: form });
     expect(imported.response.status).toBe(201);
     expect(imported.body.document.id).not.toBe(created.document.id);
-    expect(imported.body.document.canvas).toEqual(created.document.canvas);
+    expect(imported.body.document.pages[0]!.canvas).toEqual(created.document.pages[0]!.canvas);
   });
 
   it('broadcasts snapshots and commits over WebSocket', async () => {
