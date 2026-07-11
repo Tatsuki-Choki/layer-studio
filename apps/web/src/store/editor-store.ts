@@ -459,10 +459,14 @@ export const useEditorStore = create<StudioState>((set, get) => {
     importFile: async (file) => {
       set({ loading: true });
       try {
-        const envelope = await studioApi.importFile(file);
+        const { importWarnings, ...envelope } = await studioApi.importFile(file);
         window.history.pushState({}, '', `/document/${envelope.document.id}`);
         set({ envelope, activePageId: envelope.document.pages[0]!.id, selectedIds: [], selectionExpandsGroups: true, textSelection: null, loading: false, saveState: 'saved' });
         attachSocket(envelope.document.id);
+        if (importWarnings?.length) {
+          console.warn('[PSDインポート] 注意事項:', importWarnings);
+          notify(`PSDを取り込みました（注意 ${importWarnings.length}件、詳細はコンソール）`);
+        }
       } catch (error) {
         set({ loading: false });
         notify(messageFromError(error));

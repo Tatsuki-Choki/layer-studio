@@ -185,6 +185,56 @@ describe('Layer Studio API', () => {
     expect(metadata).toMatchObject({ width: 1280, height: 960, format: 'png' });
   });
 
+  it('imports a PSD as rasterized layers with groups, clipping, and warnings', async () => {
+    const { writePsdBuffer } = await import('ag-psd');
+    const rgba = (width: number, height: number, color: [number, number, number, number]) => {
+      const data = new Uint8ClampedArray(width * height * 4);
+      for (let i = 0; i < data.length; i += 4) data.set(color, i);
+      return { width, height, data };
+    };
+    const psd = writePsdBuffer({
+      width: 200,
+      height: 150,
+      imageData: rgba(200, 150, [255, 255, 255, 255]) as unknown as ImageData,
+      children: [
+        { name: '背景', left: 0, top: 0, right: 200, bottom: 150, imageData: rgba(200, 150, [10, 20, 30, 255]) as unknown as ImageData },
+        {
+          name: 'グループ',
+          opacity: 1,
+          children: [
+            { name: '赤', left: 10, top: 20, right: 60, bottom: 70, imageData: rgba(50, 50, [255, 0, 0, 255]) as unknown as ImageData },
+            { name: '青', left: 30, top: 30, right: 80, bottom: 80, clipping: true, hidden: false, imageData: rgba(50, 50, [0, 0, 255, 255]) as unknown as ImageData },
+          ],
+        },
+        { name: '非表示', left: 0, top: 0, right: 20, bottom: 20, hidden: true, imageData: rgba(20, 20, [0, 255, 0, 128]) as unknown as ImageData },
+      ],
+    });
+
+    const form = new FormData();
+    form.append('file', new Blob([Uint8Array.from(psd).buffer]), 'テスト.psd');
+    const { response, body } = await request<DocumentEnvelope & { importWarnings?: string[] }>('/import', { method: 'POST', body: form });
+    expect(response.status).toBe(201);
+    expect(body.document.name).toBe('テスト');
+
+    const page = body.document.pages[0]!;
+    expect(page.canvas).toMatchObject({ width: 200, height: 150 });
+    const layers = page.layerOrder.map((id) => page.layers[id]!);
+    expect(layers.map((layer) => layer.name)).toEqual(['PSD参照（元の見た目）', '背景', 'グループ/赤', 'グループ/青', '非表示']);
+    const [reference, , red, blue, hidden] = layers;
+    expect(reference).toMatchObject({ visible: false, locked: true });
+    expect(red).toMatchObject({ x: 10, y: 20, width: 50, height: 50 });
+    expect(blue!.clipToBelow).toBe(true);
+    expect(blue!.groupId).toBe(red!.groupId);
+    expect(red!.groupId).toBeTruthy();
+    expect(hidden!.visible).toBe(false);
+
+    // 書き出しまで通ること（受け入れ基準）
+    const png = await fetch(`${context.baseUrl}/api/v1/documents/${body.document.id}/export?format=png`);
+    expect(png.status).toBe(200);
+    const metadata = await sharp(Buffer.from(await png.arrayBuffer())).metadata();
+    expect(metadata).toMatchObject({ width: 200, height: 150 });
+  });
+
   it('round-trips a portable JSON project and assigns a new id on collision', async () => {
     const created = await createDocument();
     const exported = await fetch(`${context.baseUrl}/api/v1/documents/${created.document.id}/export?format=json`);

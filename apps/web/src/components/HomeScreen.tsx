@@ -88,7 +88,7 @@ export function HomeScreen() {
         <div className="home-actions">
           <button className="icon-button" onClick={() => setSettingsOpen((value) => !value)} aria-label="表示設定"><SlidersIcon size={18} /></button>
           <button className="glass-button" onClick={() => fileRef.current?.click()}><ImportIcon size={16} />読み込む</button>
-          <input ref={fileRef} hidden type="file" accept="application/json,image/png,image/jpeg,image/webp" onChange={(event) => {
+          <input ref={fileRef} hidden type="file" accept="application/json,image/png,image/jpeg,image/webp,.psd,.psb" onChange={(event) => {
             const file = event.target.files?.[0];
             if (file) void importFile(file);
             event.currentTarget.value = '';

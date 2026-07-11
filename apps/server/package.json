@@ -21,6 +21,7 @@
     "@huggingface/transformers": "^4.2.0",
     "@layer-studio/core": "workspace:*",
     "@layer-studio/renderer": "workspace:*",
+    "ag-psd": "^31.0.2",
     "better-sqlite3": "^11.10.0",
     "fastify": "^5.4.0",
     "sharp": "^0.34.2",

@@ -6,4 +6,5 @@ export * from './factories.js';
 export * from './geometry.js';
 export * from './groups.js';
 export * from './image.js';
+export * from './psd.js';
 export * from './text.js';

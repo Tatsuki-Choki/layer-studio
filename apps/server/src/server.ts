@@ -24,6 +24,7 @@ import sharp from 'sharp';
 import { z, ZodError } from 'zod';
 import { AssetStore, decodeAssetData, looksLikeJson, toAssetRef } from './assets.js';
 import { ApiError } from './errors.js';
+import { importPsd, looksLikePsd } from './psd-import.js';
 import { StudioRepository } from './repository.js';
 
 export type BuildServerOptions = {
@@ -118,7 +119,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
   await app.register(websocket);
   await app.register(multipart, {
-    limits: { files: 1, fileSize: 110 * 1024 * 1024, fields: 16 },
+    // PSDインポート（要件: 200MBまで）に合わせた上限
+    limits: { files: 1, fileSize: 220 * 1024 * 1024, fields: 16 },
   });
 
   app.addHook('onRequest', async (request, reply) => {
@@ -249,6 +251,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
       const buffer = await upload.toBuffer();
       if (looksLikeJson(upload.filename, upload.mimetype)) {
         result = await importProject(parseProject(buffer), repository, assetStore);
+      } else if (looksLikePsd(upload.filename, buffer)) {
+        const imported = await importPsd(buffer, upload.filename, repository, assetStore);
+        return reply.code(201).send({ ...imported.envelope, importWarnings: imported.warnings });
       } else {
         result = await importImage(buffer, upload.filename, repository, assetStore);
       }

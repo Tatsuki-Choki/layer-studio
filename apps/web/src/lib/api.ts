@@ -140,7 +140,8 @@ export const studioApi = {
   importFile(file: File) {
     const body = new FormData();
     body.append('file', file);
-    return request<DocumentEnvelope>('/import', { method: 'POST', body });
+    // importWarnings はPSD取り込み時のみ付く（ラスタライズ・スキップ等の注意一覧）
+    return request<DocumentEnvelope & { importWarnings?: string[] }>('/import', { method: 'POST', body });
   },
 
   assetUrl(assetId: string) {
