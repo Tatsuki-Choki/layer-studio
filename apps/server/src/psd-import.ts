@@ -101,22 +101,12 @@ export async function importPsd(
   }
 
   for (const planLayer of plan.layers) {
-    let assetId: string;
-    try {
-      const asset = await store.save(await toPng(planLayer.pixels), `${name}-${planLayer.name}.png`);
-      document.assets[asset.id] = asset;
-      assetId = asset.id;
-    } catch (error) {
-      warnings.push(`「${planLayer.name}」: 画像化に失敗したためスキップしました（${error instanceof Error ? error.message : String(error)}）`);
-      continue;
-    }
     let groupId: string | undefined;
     if (planLayer.groupKey) {
       groupId = groupIds.get(planLayer.groupKey) ?? randomUUID();
       groupIds.set(planLayer.groupKey, groupId);
     }
-    const layer = createLayer('image', {
-      assetId,
+    const common = {
       name: planLayer.name,
       x: planLayer.x,
       y: planLayer.y,
@@ -127,7 +117,45 @@ export async function importPsd(
       ...(planLayer.clipToBelow ? { clipToBelow: true } : {}),
       ...(planLayer.blendMode !== 'normal' ? { blendMode: planLayer.blendMode as BlendMode } : {}),
       ...(groupId ? { groupId } : {}),
-    });
+    };
+
+    let layer;
+    if (planLayer.kind === 'text') {
+      layer = createLayer('text', {
+        ...common,
+        text: planLayer.text,
+        fontFamily: planLayer.fontFamily,
+        fontSize: planLayer.fontSize,
+        fontWeight: planLayer.fontWeight,
+        lineHeight: planLayer.lineHeight,
+        letterSpacing: planLayer.letterSpacing,
+        textAlign: planLayer.textAlign,
+        fill: planLayer.fill,
+        ...(planLayer.writingMode === 'vertical' ? { writingMode: 'vertical' as const } : {}),
+        ...(planLayer.strokes ? { strokes: planLayer.strokes } : {}),
+        ...(planLayer.shadow ? { dropShadow: { enabled: true, ...planLayer.shadow } } : {}),
+        ...(planLayer.outerGlow ? { outerGlow: { enabled: true, ...planLayer.outerGlow } } : {}),
+      });
+    } else if (planLayer.kind === 'rectangle' || planLayer.kind === 'ellipse') {
+      layer = createLayer(planLayer.kind, {
+        ...common,
+        fill: planLayer.fill,
+        ...(planLayer.stroke ? { stroke: planLayer.stroke, strokeWidth: planLayer.strokeWidth } : { strokeWidth: 0 }),
+        ...(planLayer.kind === 'rectangle' ? { cornerRadius: planLayer.cornerRadius } : {}),
+        ...(planLayer.shadow ? { dropShadow: { enabled: true, ...planLayer.shadow } } : {}),
+      });
+    } else {
+      let assetId: string;
+      try {
+        const asset = await store.save(await toPng(planLayer.pixels), `${name}-${planLayer.name}.png`);
+        document.assets[asset.id] = asset;
+        assetId = asset.id;
+      } catch (error) {
+        warnings.push(`「${planLayer.name}」: 画像化に失敗したためスキップしました（${error instanceof Error ? error.message : String(error)}）`);
+        continue;
+      }
+      layer = createLayer('image', { ...common, assetId });
+    }
     page.layers[layer.id] = layer;
     page.layerOrder.push(layer.id);
   }

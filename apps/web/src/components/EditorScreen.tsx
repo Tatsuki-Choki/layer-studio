@@ -7,7 +7,7 @@ import {
   LockIcon, MinusIcon, PlusIcon, RectIcon, RedoIcon, ScissorsIcon, SendBackIcon, ShapesIcon, SidebarIcon,
   SlidersIcon, TextIcon, TrashIcon, UndoIcon, UnlockIcon,
 } from './icons';
-import { clipBaseFor, expandGroupedLayerIds, graphemeIndexFromCodeUnitOffset, hasImageAdjustments, remapTextMetadataForEdit, shapePoints, splitGraphemes, TEXT_LIMITS, type AlignmentMode, type BlendMode, type ImageAdjustments, type Layer, type ShapeKind } from '@layer-studio/core';
+import { clipBaseFor, expandGroupedLayerIds, graphemeIndexFromCodeUnitOffset, hasImageAdjustments, remapTextMetadataForEdit, shapePoints, splitGraphemes, TEXT_LIMITS, type AlignmentMode, type BlendMode, type GradientStop, type ImageAdjustments, type Layer, type ShapeKind, type TextGradient } from '@layer-studio/core';
 import { CanvasStage } from './CanvasStage';
 import { pickColor } from '../lib/eyedropper';
 import { clamp, FONT_LABELS, FONT_OPTIONS, layerColor, LAYER_LABELS, SHAPE_LABELS } from '../lib/model';
@@ -617,10 +617,9 @@ function TextStylePanel({ layer }: { layer: Extract<Layer, { type: 'text' }> }) 
     </div>
 
     <div className="style-group">
-      <label className="style-head"><span>グラデーション</span><input className="macos-switch" type="checkbox" checked={!!gradient?.enabled} disabled={layer.locked} onChange={() => patch({ gradient: gradient?.enabled ? { ...gradient, enabled: false } : { enabled: true, angle: gradient?.angle ?? 90, from: gradient?.from ?? layer.fill, to: gradient?.to ?? '#0a84ff' } })} /></label>
+      <label className="style-head"><span>グラデーション</span><input className="macos-switch" type="checkbox" checked={!!gradient?.enabled} disabled={layer.locked} onChange={() => patch({ gradient: gradient?.enabled ? { ...gradient, enabled: false } : { enabled: true, angle: gradient?.angle ?? 90, stops: gradient?.stops ?? [{ offset: 0, color: layer.fill }, { offset: 1, color: '#0a84ff' }] } })} /></label>
       {gradient?.enabled && <>
-        <ColorField label="開始色" value={gradient.from} disabled={layer.locked} onChange={(value) => patch({ gradient: { ...gradient, from: value } })} />
-        <ColorField label="終了色" value={gradient.to} disabled={layer.locked} onChange={(value) => patch({ gradient: { ...gradient, to: value } })} />
+        <GradientStopsEditor key={layer.id} gradient={gradient} disabled={layer.locked} onChange={(next) => patch({ gradient: next })} />
         <div className="field-grid" style={{ marginTop: 8 }}><NumberField label="角度" suffix="°" value={gradient.angle} min={-360} max={360} disabled={layer.locked} onCommit={(value) => patch({ gradient: { ...gradient, angle: value } })} /></div>
       </>}
     </div>
@@ -635,6 +634,91 @@ function TextStylePanel({ layer }: { layer: Extract<Layer, { type: 'text' }> }) 
     </div>
 
   </>;
+}
+
+const GRADIENT_STOP_LIMITS = { min: 2, max: 32 } as const;
+
+/** グラデーションのCSSプレビュー用に color-mix で不透明度を焼き込む（opacity省略時は1扱い） */
+function gradientStopCss(stop: GradientStop): string {
+  const opacity = stop.opacity ?? 1;
+  if (opacity >= 1) return stop.color;
+  return `color-mix(in srgb, ${stop.color} ${Math.round(opacity * 100)}%, transparent)`;
+}
+
+/** ストップ列エディタ：プレビューバー＋マーカー＋選択中ストップの色・位置・不透明度編集 */
+function GradientStopsEditor({ gradient, disabled = false, onChange }: { gradient: TextGradient; disabled?: boolean; onChange: (next: TextGradient) => void }) {
+  const stops = gradient.stops;
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const clampedIndex = Math.min(selectedIndex, stops.length - 1);
+  const sorted = [...stops].sort((a, b) => a.offset - b.offset);
+  const selected = stops[clampedIndex];
+
+  /** ストップ配列を更新し、offset順に並べ替えた上で、編集対象だったストップを再選択する */
+  const commit = (nextStops: GradientStop[], focusStop: GradientStop) => {
+    const resorted = [...nextStops].sort((a, b) => a.offset - b.offset);
+    const nextIndex = resorted.indexOf(focusStop);
+    setSelectedIndex(nextIndex < 0 ? 0 : nextIndex);
+    onChange({ ...gradient, stops: resorted });
+  };
+
+  const updateSelected = (patch: Partial<GradientStop>) => {
+    if (!selected) return;
+    const focusStop: GradientStop = {
+      offset: patch.offset ?? selected.offset,
+      color: patch.color ?? selected.color,
+      opacity: patch.opacity !== undefined ? patch.opacity : selected.opacity,
+    };
+    commit(stops.map((stop, index) => (index === clampedIndex ? focusStop : stop)), focusStop);
+  };
+
+  const addStop = () => {
+    if (!selected || stops.length >= GRADIENT_STOP_LIMITS.max) return;
+    const sortedIndex = sorted.indexOf(selected);
+    const neighbor = sorted[sortedIndex + 1] ?? sorted[sortedIndex - 1];
+    const offset = neighbor ? (selected.offset + neighbor.offset) / 2 : selected.offset;
+    const newStop: GradientStop = { offset: Math.min(1, Math.max(0, offset)), color: selected.color, opacity: selected.opacity };
+    commit([...stops, newStop], newStop);
+  };
+
+  const deleteStop = () => {
+    if (stops.length <= GRADIENT_STOP_LIMITS.min) return;
+    const remaining = stops.filter((_, index) => index !== clampedIndex);
+    const focusStop = remaining[Math.min(clampedIndex, remaining.length - 1)];
+    if (!focusStop) return;
+    commit(remaining, focusStop);
+  };
+
+  const barBackground = `linear-gradient(to right, ${sorted.map((stop) => `${gradientStopCss(stop)} ${stop.offset * 100}%`).join(', ')})`;
+
+  return (
+    <div className="gradient-stops-editor">
+      <div className="gradient-bar" style={{ background: barBackground }}>
+        {stops.map((stop, index) => (
+          <button
+            key={index}
+            type="button"
+            className={`gradient-stop-marker${index === clampedIndex ? ' active' : ''}`}
+            style={{ left: `${stop.offset * 100}%`, background: safeHex(stop.color) }}
+            aria-label={`ストップ${index + 1}を選択（${Math.round(stop.offset * 100)}%）`}
+            disabled={disabled}
+            onClick={() => setSelectedIndex(index)}
+          />
+        ))}
+      </div>
+      <div className="gradient-stop-toolbar">
+        <span>ストップ {clampedIndex + 1} / {stops.length}</span>
+        <button type="button" className="icon-button tiny" aria-label="ストップを追加" disabled={disabled || stops.length >= GRADIENT_STOP_LIMITS.max} onClick={addStop}><PlusIcon size={13} /></button>
+        <button type="button" className="icon-button tiny" aria-label="ストップを削除" disabled={disabled || stops.length <= GRADIENT_STOP_LIMITS.min} onClick={deleteStop}><CloseIcon size={12} /></button>
+      </div>
+      {selected && <>
+        <ColorField label="色" value={selected.color} disabled={disabled} onChange={(value) => updateSelected({ color: value })} />
+        <div className="field-grid two" style={{ marginTop: 8 }}>
+          <NumberField label="位置" suffix="%" value={Math.round(selected.offset * 100)} min={0} max={100} disabled={disabled} onCommit={(value) => updateSelected({ offset: clamp(value, 0, 100) / 100 })} />
+          <NumberField label="不透明度" suffix="%" value={Math.round((selected.opacity ?? 1) * 100)} min={0} max={100} disabled={disabled} onCommit={(value) => updateSelected({ opacity: clamp(value, 0, 100) / 100 })} />
+        </div>
+      </>}
+    </div>
+  );
 }
 
 const BLEND_MODES: Array<{ value: BlendMode; label: string }> = [

@@ -208,7 +208,15 @@ function renderText(layer: TextLayer): string {
   if (layer.gradient?.enabled) {
     const gradientId = `ls-grad-${layer.id}`;
     const { x1, y1, x2, y2 } = gradientCoords(layer.gradient.angle);
-    defs.push(`<linearGradient id="${gradientId}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"><stop offset="0" stop-color="${escapeXml(layer.gradient.from)}"/><stop offset="1" stop-color="${escapeXml(layer.gradient.to)}"/></linearGradient>`);
+    // stops は offset 昇順を強制しない仕様のため、描画前にソートする
+    const stops = [...layer.gradient.stops].sort((a, b) => a.offset - b.offset);
+    const stopMarkup = stops
+      .map((stop) => {
+        const opacityAttr = stop.opacity === undefined ? '' : ` stop-opacity="${stop.opacity}"`;
+        return `<stop offset="${stop.offset}" stop-color="${escapeXml(stop.color)}"${opacityAttr}/>`;
+      })
+      .join('');
+    defs.push(`<linearGradient id="${gradientId}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}">${stopMarkup}</linearGradient>`);
     fill = `url(#${gradientId})`;
   }
 

@@ -238,4 +238,40 @@ describe('renderDocumentToSvg', () => {
     expect(svg).toContain(`<mask id="ls-clip-${base.id}" mask-type="alpha"`);
     expect(svg).toContain(`<g mask="url(#ls-clip-${base.id})">`);
   });
+
+  it('renders a multi-stop text gradient with per-stop opacity, sorted by offset', async () => {
+    const text = createLayer('text', {
+      text: 'Grad',
+      x: 0,
+      y: 0,
+      gradient: {
+        enabled: true,
+        angle: 45,
+        // わざと offset を昇順以外の順で渡し、ソートされることを検証する
+        stops: [
+          { offset: 1, color: '#0000ff' },
+          { offset: 0, color: '#ff0000', opacity: 0.5 },
+          { offset: 0.5, color: '#00ff00', opacity: 0.25 },
+        ],
+      },
+    });
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'layer.create', layer: text },
+    ]);
+
+    const svg = await renderDocumentToSvg(document);
+
+    expect(svg).toContain(`<linearGradient id="ls-grad-${text.id}"`);
+    const stopOrder = [
+      '<stop offset="0" stop-color="#ff0000" stop-opacity="0.5"/>',
+      '<stop offset="0.5" stop-color="#00ff00" stop-opacity="0.25"/>',
+      '<stop offset="1" stop-color="#0000ff"/>',
+    ];
+    let searchFrom = 0;
+    for (const stop of stopOrder) {
+      const index = svg.indexOf(stop, searchFrom);
+      expect(index).toBeGreaterThanOrEqual(0);
+      searchFrom = index + stop.length;
+    }
+  });
 });

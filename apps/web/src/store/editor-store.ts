@@ -44,6 +44,9 @@ type StudioState = {
   reduceTransparency: boolean;
   toast: string | null;
   error: string | null;
+  /** PSD取り込み直後の変換レポート（ラスタライズ・フォント置換などの注意一覧） */
+  importReport: { name: string; warnings: string[] } | null;
+  dismissImportReport: () => void;
   bootstrap: () => Promise<void>;
   createDocument: (input: { name?: string; width: number; height: number; background?: string }) => Promise<void>;
   openDocument: (id: string, updateHistory?: boolean) => Promise<void>;
@@ -315,6 +318,8 @@ export const useEditorStore = create<StudioState>((set, get) => {
     reduceTransparency: initialSettings.reduceTransparency,
     toast: null,
     error: null,
+    importReport: null,
+    dismissImportReport: () => set({ importReport: null }),
 
     notify,
 
@@ -464,8 +469,7 @@ export const useEditorStore = create<StudioState>((set, get) => {
         set({ envelope, activePageId: envelope.document.pages[0]!.id, selectedIds: [], selectionExpandsGroups: true, textSelection: null, loading: false, saveState: 'saved' });
         attachSocket(envelope.document.id);
         if (importWarnings?.length) {
-          console.warn('[PSDインポート] 注意事項:', importWarnings);
-          notify(`PSDを取り込みました（注意 ${importWarnings.length}件、詳細はコンソール）`);
+          set({ importReport: { name: envelope.document.name, warnings: importWarnings } });
         }
       } catch (error) {
         set({ loading: false });

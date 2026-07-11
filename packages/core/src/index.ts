@@ -7,4 +7,5 @@ export * from './geometry.js';
 export * from './groups.js';
 export * from './image.js';
 export * from './psd.js';
+export * from './grd.js';
 export * from './text.js';

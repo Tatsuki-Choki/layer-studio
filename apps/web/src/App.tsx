@@ -52,10 +52,25 @@ export function App() {
 function GlobalFeedback() {
   const toast = useEditorStore((state) => state.toast);
   const error = useEditorStore((state) => state.error);
+  const importReport = useEditorStore((state) => state.importReport);
+  const dismissImportReport = useEditorStore((state) => state.dismissImportReport);
   return (
     <>
       {toast && <div className="toast" role="status">{toast}</div>}
       {error && <div className="error-banner" role="alert">{error}</div>}
+      {importReport && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={dismissImportReport}>
+          <div className="modal-card glass-panel import-report" role="dialog" aria-label="PSD取り込みレポート" onMouseDown={(event) => event.stopPropagation()}>
+            <p className="eyebrow">PSD取り込みレポート</p>
+            <h2>「{importReport.name}」を取り込みました</h2>
+            <p className="import-report-note">{importReport.warnings.length}件の項目は完全には再現できていません。非表示の「PSD参照（元の見た目）」レイヤーを表示すると、元の見た目と比較できます。</p>
+            <ul className="import-report-list">
+              {importReport.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+            </ul>
+            <div className="modal-actions"><button type="button" className="primary-button" onClick={dismissImportReport}>OK</button></div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

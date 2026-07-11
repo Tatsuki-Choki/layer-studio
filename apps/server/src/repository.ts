@@ -1,12 +1,17 @@
 import Database from 'better-sqlite3';
 import {
   applyCommandBatch,
+  gradientStopSchema,
   validateDocument,
   type CommandBatch,
   type DocumentEnvelope,
   type DocumentV1,
+  type GradientStop,
 } from '@layer-studio/core';
+import { z } from 'zod';
 import { ApiError } from './errors.js';
+
+const gradientPresetStopsSchema = z.array(gradientStopSchema).min(1).max(32);
 
 type DocumentRow = {
   id: string;

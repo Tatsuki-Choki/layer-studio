@@ -530,8 +530,11 @@ class VerticalText extends FabricObject {
     if (layer.gradient?.enabled) {
       const { x1, y1, x2, y2 } = gradientCoords(layer.gradient.angle);
       const gradient = ctx.createLinearGradient(x1 * this.width, y1 * this.height, x2 * this.width, y2 * this.height);
-      gradient.addColorStop(0, layer.gradient.from);
-      gradient.addColorStop(1, layer.gradient.to);
+      // stops は offset 昇順を強制しない仕様のため、描画前にソートする
+      const stops = [...layer.gradient.stops].sort((a, b) => a.offset - b.offset);
+      for (const stop of stops) {
+        gradient.addColorStop(stop.offset, colorWithOpacity(stop.color, stop.opacity));
+      }
       mainFill = gradient;
     }
 
@@ -562,6 +565,14 @@ class VerticalText extends FabricObject {
 
     ctx.restore();
   }
+}
+
+/** 自由形式のCSS色文字列に opacity（未指定は1）を合成してrgba()にする。グラデーションストップ用。 */
+function colorWithOpacity(color: string, opacity: number | undefined): string {
+  if (opacity === undefined) return color;
+  const parsed = new Color(color);
+  parsed.setAlpha(parsed.getAlpha() * opacity);
+  return parsed.toRgba();
 }
 
 /** Fabric の共通合成設定。テキスト影は多重境界線も含める既存の専用描画を使う。 */
@@ -677,14 +688,16 @@ async function objectFromLayer(layer: Layer): Promise<StudioObject> {
       }
       if (layer.gradient?.enabled) {
         const { x1, y1, x2, y2 } = gradientCoords(layer.gradient.angle);
+        // stops は offset 昇順を強制しない仕様のため、描画前にソートする
+        const stops = [...layer.gradient.stops].sort((a, b) => a.offset - b.offset);
         textbox.set('fill', new Gradient({
           type: 'linear',
           gradientUnits: 'percentage',
           coords: { x1, y1, x2, y2 },
-          colorStops: [
-            { offset: 0, color: layer.gradient.from },
-            { offset: 1, color: layer.gradient.to },
-          ],
+          colorStops: stops.map((stop) => ({
+            offset: stop.offset,
+            color: colorWithOpacity(stop.color, stop.opacity),
+          })),
         }));
       }
       object = textbox;

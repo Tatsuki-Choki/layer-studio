@@ -41,12 +41,38 @@ export const textStrokeSchema = z.object({
   width: z.number().finite().min(TEXT_LIMITS.strokeWidth.min).max(TEXT_LIMITS.strokeWidth.max),
 });
 
-export const textGradientSchema = z.object({
+export const gradientStopSchema = z.object({
+  /** 0..1 の位置 */
+  offset: z.number().min(0).max(1),
+  color: colorSchema,
+  /** 省略時 1。SVG の stop-opacity に対応 */
+  opacity: z.number().min(0).max(1).optional(),
+});
+
+const textGradientShapeSchema = z.object({
   enabled: z.boolean(),
   angle: z.number().finite().min(-360).max(360),
-  from: colorSchema,
-  to: colorSchema,
+  /** 2〜最大32ストップ。offset昇順推奨（未強制）。 */
+  stops: z.array(gradientStopSchema).min(2).max(32),
 });
+
+/** 旧 `{ enabled, angle, from, to }` 形式（2色固定）を、読み込み時に `stops` へ変換する。保存形式は新形式に一本化。 */
+function migrateLegacyGradient(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return value;
+  const record = value as Record<string, unknown>;
+  if ('stops' in record) return value;
+  if (!('from' in record) || !('to' in record)) return value;
+  const { from, to, ...rest } = record;
+  return {
+    ...rest,
+    stops: [
+      { offset: 0, color: from },
+      { offset: 1, color: to },
+    ],
+  };
+}
+
+export const textGradientSchema = z.preprocess(migrateLegacyGradient, textGradientShapeSchema);
 
 export const textOuterGlowSchema = z.object({
   enabled: z.boolean(),
@@ -399,6 +425,7 @@ export const documentSchema = z.preprocess(migrateLegacyDocument, documentV3Sche
 export type TextLayer = z.infer<typeof textLayerSchema>;
 export type TextStroke = z.infer<typeof textStrokeSchema>;
 export type TextGradient = z.infer<typeof textGradientSchema>;
+export type GradientStop = z.infer<typeof gradientStopSchema>;
 export type TextOuterGlow = z.infer<typeof textOuterGlowSchema>;
 export type TextCharStyle = z.infer<typeof textCharStyleSchema>;
 export type BlendMode = z.infer<typeof blendModeSchema>;
