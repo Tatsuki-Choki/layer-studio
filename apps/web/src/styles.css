@@ -425,7 +425,8 @@ input[type="range"]::-moz-range-thumb {
 .recent-card-action:active { transform: scale(.94); }
 .recent-preview {
   position: relative;
-  display: grid; place-items: center;
+  /* grid の暗黙行は auto 高になり img の max-height:100% が解決されないため flex を使う */
+  display: flex; align-items: center; justify-content: center;
   height: 186px;
   overflow: hidden;
   padding: 14px;
@@ -447,8 +448,10 @@ input[type="range"]::-moz-range-thumb {
     inset 0 1.5px .5px -.5px var(--glass-bevel);
 }
 .recent-preview img {
+  /* width/height 100% だとグリッド内で高さが解決されず枠からはみ出す（正方形が下切れする） */
   display: block;
-  width: 100%; height: 100%;
+  max-width: 100%; max-height: 100%;
+  width: auto; height: auto;
   object-fit: contain;
   border-radius: 7px;
   box-shadow: 0 4px 16px rgba(18, 22, 30, .18);
