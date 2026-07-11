@@ -10,6 +10,7 @@ export const LAYER_LABELS: Record<LayerType, string> = {
   rectangle: '長方形',
   ellipse: '楕円',
   line: '線',
+  path: 'パス',
   image: '画像',
   shape: '図形',
 };
@@ -26,7 +27,7 @@ type CreateDocumentOptions = {
 export function createDocument(options: CreateDocumentOptions = {}): DocumentV1 {
   const now = options.now ?? new Date().toISOString();
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     id: options.id ?? randomUUID(),
     name: options.name ?? '無題のデザイン',
     pages: [{
@@ -107,6 +108,23 @@ export function createLayer<T extends LayerType>(type: T, options: CreateLayerOp
         height: options.height ?? 1,
         stroke: '#17181a',
         strokeWidth: 8,
+        ...options,
+        id,
+        type,
+      } as LayerByType<T>;
+    case 'path':
+      return {
+        ...common,
+        width: options.width ?? 100,
+        height: options.height ?? 100,
+        path: [['M', 0, 0], ['L', 100, 100]],
+        pathBounds: { x: 0, y: 0, width: 100, height: 100 },
+        fill: null,
+        stroke: '#17181a',
+        strokeWidth: 8,
+        strokeLineCap: 'round',
+        strokeLineJoin: 'round',
+        fillRule: 'nonzero',
         ...options,
         id,
         type,

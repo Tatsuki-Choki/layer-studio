@@ -16,6 +16,7 @@ export type DocumentSummary = {
   pageCount: number;
   createdAt: string;
   updatedAt: string;
+  archivedAt: string | null;
 };
 
 export type DocumentEvent = {
@@ -67,9 +68,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const studioApi = {
-  async listDocuments(): Promise<DocumentSummary[]> {
-    const result = await request<{ documents: DocumentEnvelope[] }>('/documents');
-    return result.documents.map(({ revision, document }) => ({
+  async listDocuments(archived = false): Promise<DocumentSummary[]> {
+    const result = await request<{ documents: Array<DocumentEnvelope & { archivedAt?: string | null }> }>(`/documents${archived ? '?archived=true' : ''}`);
+    return result.documents.map(({ revision, document, archivedAt }) => ({
       id: document.id,
       name: document.name,
       revision,
@@ -78,6 +79,7 @@ export const studioApi = {
       pageCount: document.pages.length,
       createdAt: document.createdAt,
       updatedAt: document.updatedAt,
+      archivedAt: archivedAt ?? null,
     }));
   },
 
@@ -95,6 +97,13 @@ export const studioApi = {
   async deleteDocument(id: string): Promise<void> {
     const response = await fetch(`${API_ROOT}/documents/${id}`, { method: 'DELETE' });
     if (!response.ok) throw new ApiError(`削除に失敗しました（${response.status}）`, response.status);
+  },
+
+  setDocumentArchived(id: string, archived: boolean) {
+    return request<DocumentEnvelope & { archivedAt: string | null }>(`/documents/${id}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ archived }),
+    });
   },
 
   sendCommands(documentId: string, batch: CommandBatch) {

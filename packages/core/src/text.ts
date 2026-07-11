@@ -7,7 +7,48 @@ import type { TextLayer } from './types.js';
  * SVG フィルタの stdDeviation 換算など）だけを各実装に残す。
  */
 
-export type VerticalGlyph = { char: string; x: number; y: number; size: number };
+export type VerticalGlyph = { char: string; x: number; y: number; size: number; globalIndex: number };
+
+const graphemeSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : undefined;
+
+/** 結合文字・国旗・ZWJ絵文字を1文字として扱う、全編集経路共通の分割。 */
+export function splitGraphemes(value: string): string[] {
+  return graphemeSegmenter
+    ? [...graphemeSegmenter.segment(value)].map((entry) => entry.segment)
+    : Array.from(value);
+}
+
+/** textareaのUTF-16 offsetを、保存形式で使うgrapheme indexへ変換する。 */
+export function graphemeIndexFromCodeUnitOffset(value: string, offset: number): number {
+  const clamped = Math.max(0, Math.min(value.length, offset));
+  if (!graphemeSegmenter) return Array.from(value.slice(0, clamped)).length;
+  let count = 0;
+  for (const entry of graphemeSegmenter.segment(value)) {
+    if (entry.index + entry.segment.length > clamped) break;
+    count += 1;
+  }
+  return count;
+}
+
+const GENERIC_FONT_FAMILIES = new Set([
+  'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui',
+  'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'emoji', 'math', 'fangsong',
+]);
+
+/** CanvasとSVGへ同じ、安全なCSS font-family stackを渡す。 */
+export function fontFamilyStack(fontFamily: string): string {
+  if (fontFamily === 'Noto Sans JP') return '"Noto Sans JP Variable", "Noto Sans JP", sans-serif';
+  if (fontFamily === 'Noto Serif JP') return '"Noto Serif JP Variable", "Noto Serif JP", serif';
+  const families = fontFamily.split(',').map((value) => value.trim()).filter(Boolean);
+  const normalized = families.map((value) => {
+    const clean = value.replace(/^['"]|['"]$/g, '').replaceAll('"', '').replaceAll('\\', '').trim();
+    return GENERIC_FONT_FAMILIES.has(clean.toLowerCase()) ? clean.toLowerCase() : `"${clean}"`;
+  }).filter((value) => value !== '""');
+  if (!normalized.some((value) => GENERIC_FONT_FAMILIES.has(value))) normalized.push('sans-serif');
+  return normalized.join(', ') || 'sans-serif';
+}
 
 /**
  * 縦書きテキストのグリフ配置（レイヤーローカル座標、各グリフの中心点）。
@@ -25,7 +66,7 @@ export function verticalTextLayout(
   const result: VerticalGlyph[] = [];
   let globalBase = 0;
   columns.forEach((column, columnIndex) => {
-    const glyphs = Array.from(column);
+    const glyphs = splitGraphemes(column);
     const sizes = glyphs.map((_, charIndex) => layer.charSizes?.[String(globalBase + charIndex)] ?? layer.fontSize);
     const advances = sizes.map((size) => size + layer.letterSpacing);
     const gaps = glyphs.map((_, charIndex) => (charIndex === 0 ? 0 : kernAt(globalBase + charIndex - 1)));
@@ -41,7 +82,13 @@ export function verticalTextLayout(
     let cursorY = startY;
     glyphs.forEach((char, charIndex) => {
       cursorY += gaps[charIndex]!;
-      result.push({ char, x: centerX, y: cursorY + advances[charIndex]! / 2, size: sizes[charIndex]! });
+      result.push({
+        char,
+        x: centerX,
+        y: cursorY + advances[charIndex]! / 2,
+        size: sizes[charIndex]!,
+        globalIndex: globalBase + charIndex,
+      });
       cursorY += advances[charIndex]!;
     });
     globalBase += glyphs.length + 1;
@@ -90,4 +137,46 @@ export function textStylePasses(layer: Pick<TextLayer, 'strokes' | 'outerGlow' |
   for (const stroke of strokes) passes.push({ kind: 'stroke', color: stroke.color, width: stroke.width * 2 });
   passes.push({ kind: 'fill' });
   return passes;
+}
+
+/**
+ * テキスト欄からの置換編集に合わせ、通しindexの文字書式とカーニングを安全に移動する。
+ * 共通prefix/suffixの外側だけを保持し、置換範囲と境界のカーニングは破棄する。
+ */
+export function remapTextMetadataForEdit(layer: TextLayer, nextText: string): Pick<TextLayer, 'text' | 'charSizes' | 'charStyles' | 'kerning'> {
+  const before = splitGraphemes(layer.text);
+  const after = splitGraphemes(nextText);
+  let prefix = 0;
+  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    before.length - suffix > prefix
+    && after.length - suffix > prefix
+    && before[before.length - suffix - 1] === after[after.length - suffix - 1]
+  ) suffix += 1;
+
+  const oldChangedEnd = before.length - suffix;
+  const delta = after.length - before.length;
+  const remapCharacters = <T>(source: Record<string, T> | undefined): Record<string, T> => {
+    const result: Record<string, T> = {};
+    for (const [key, value] of Object.entries(source ?? {})) {
+      const index = Number(key);
+      const nextIndex = index < prefix ? index : index >= oldChangedEnd ? index + delta : -1;
+      if (nextIndex >= 0 && nextIndex < after.length) result[String(nextIndex)] = value;
+    }
+    return result;
+  };
+  const kerning: NonNullable<TextLayer['kerning']> = {};
+  for (const [key, value] of Object.entries(layer.kerning ?? {})) {
+    const index = Number(key);
+    const nextIndex = index < prefix - 1 ? index : index >= oldChangedEnd ? index + delta : -1;
+    if (nextIndex >= 0 && nextIndex < after.length - 1) kerning[String(nextIndex)] = value;
+  }
+
+  return {
+    text: nextText,
+    charSizes: remapCharacters(layer.charSizes),
+    charStyles: remapCharacters(layer.charStyles),
+    kerning,
+  };
 }

@@ -2,15 +2,15 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { createPortal } from 'react-dom';
 import {
   AlignBottomIcon, AlignCenterXIcon, AlignCenterYIcon, AlignLeftIcon, AlignRightIcon, AlignTopIcon,
-  ArrowLeftIcon, BringFrontIcon, ChevronDownIcon, CloseIcon, CopyIcon, CursorIcon, EllipseIcon,
+  ArrowLeftIcon, BringFrontIcon, BrushIcon, ChevronDownIcon, CloseIcon, CopyIcon, CursorIcon, DistributeHorizontalIcon, DistributeVerticalIcon, EllipseIcon,
   ExportIcon, EyedropperIcon, EyeIcon, EyeOffIcon, FitIcon, GripIcon, HandIcon, ImageIcon, ImportIcon, LayersIcon, LineIcon,
   LockIcon, MinusIcon, PlusIcon, RectIcon, RedoIcon, ScissorsIcon, SendBackIcon, ShapesIcon, SidebarIcon,
   SlidersIcon, TextIcon, TrashIcon, UndoIcon, UnlockIcon,
 } from './icons';
-import { clipBaseFor, hasImageAdjustments, shapePoints, TEXT_LIMITS, type AlignmentMode, type ImageAdjustments, type Layer, type ShapeKind } from '@layer-studio/core';
+import { clipBaseFor, expandGroupedLayerIds, graphemeIndexFromCodeUnitOffset, hasImageAdjustments, remapTextMetadataForEdit, shapePoints, splitGraphemes, TEXT_LIMITS, type AlignmentMode, type BlendMode, type ImageAdjustments, type Layer, type ShapeKind } from '@layer-studio/core';
 import { CanvasStage } from './CanvasStage';
 import { pickColor } from '../lib/eyedropper';
-import { clamp, FONT_LABELS, layerColor, LAYER_LABELS, SHAPE_LABELS } from '../lib/model';
+import { clamp, FONT_LABELS, FONT_OPTIONS, layerColor, LAYER_LABELS, SHAPE_LABELS } from '../lib/model';
 import { studioApi } from '../lib/api';
 import { activePage, useEditorStore, type EditorTool } from '../store/editor-store';
 
@@ -40,7 +40,51 @@ const tools: Array<{ id: EditorTool; label: string; icon: ReactNode; shortcut: s
   { id: 'rectangle', label: '長方形', icon: <RectIcon />, shortcut: 'R' },
   { id: 'ellipse', label: '楕円', icon: <EllipseIcon />, shortcut: 'E' },
   { id: 'line', label: '線', icon: <LineIcon />, shortcut: 'L' },
+  { id: 'brush', label: 'ブラシ', icon: <BrushIcon />, shortcut: 'B' },
 ];
+
+const ALIGN_ACTIONS: Array<{ mode: AlignmentMode; icon: ReactNode; label: string; minCount?: number }> = [
+  { mode: 'left', icon: <AlignLeftIcon />, label: '左揃え' },
+  { mode: 'horizontal-center', icon: <AlignCenterXIcon />, label: '左右中央' },
+  { mode: 'right', icon: <AlignRightIcon />, label: '右揃え' },
+  { mode: 'top', icon: <AlignTopIcon />, label: '上揃え' },
+  { mode: 'vertical-center', icon: <AlignCenterYIcon />, label: '上下中央' },
+  { mode: 'bottom', icon: <AlignBottomIcon />, label: '下揃え' },
+  { mode: 'distribute-horizontal', icon: <DistributeHorizontalIcon />, label: '水平に等間隔', minCount: 3 },
+  { mode: 'distribute-vertical', icon: <DistributeVerticalIcon />, label: '垂直に等間隔', minCount: 3 },
+];
+
+function alignActionTitle(action: (typeof ALIGN_ACTIONS)[number], selectedCount: number) {
+  if (action.minCount && selectedCount < action.minCount) return `${action.label}（${action.minCount}個以上選択）`;
+  if (!action.minCount && selectedCount === 1) return `${action.label}（キャンバス基準）`;
+  return action.label;
+}
+
+function TopbarAlignControls() {
+  const alignSelected = useEditorStore((state) => state.alignSelected);
+  const selectedCount = useEditorStore((state) => state.selectedIds.length);
+  const hasLocked = useEditorStore((state) => {
+    const page = activePage(state);
+    return state.selectedIds.some((id) => page?.layers[id]?.locked);
+  });
+  const renderButton = (action: (typeof ALIGN_ACTIONS)[number]) => (
+    <button
+      key={action.mode}
+      className="icon-button"
+      disabled={hasLocked || selectedCount < (action.minCount ?? 1)}
+      title={alignActionTitle(action, selectedCount)}
+      aria-label={action.label}
+      onClick={() => void alignSelected(action.mode)}
+    >{action.icon}</button>
+  );
+  return (
+    <div className="align-controls" role="group" aria-label="整列と分布">
+      {ALIGN_ACTIONS.filter((action) => !action.minCount).map(renderButton)}
+      <span className="align-controls-divider" />
+      {ALIGN_ACTIONS.filter((action) => action.minCount).map(renderButton)}
+    </div>
+  );
+}
 
 export function EditorScreen() {
   const envelope = useEditorStore((state) => state.envelope)!;
@@ -75,6 +119,10 @@ export function EditorScreen() {
   const shapeButtonRef = useRef<HTMLButtonElement>(null);
   const imageButtonRef = useRef<HTMLButtonElement>(null);
   const uploadImage = useEditorStore((state) => state.uploadImage);
+  const brushColor = useEditorStore((state) => state.brushColor);
+  const brushWidth = useEditorStore((state) => state.brushWidth);
+  const setBrushColor = useEditorStore((state) => state.setBrushColor);
+  const setBrushWidth = useEditorStore((state) => state.setBrushWidth);
 
   useEffect(() => setTitle(envelope.document.name), [envelope.document.name]);
   useEffect(() => { if (tool !== 'shape') setShapeFlyoutOpen(false); }, [tool]);
@@ -131,6 +179,11 @@ export function EditorScreen() {
         if (key === 'z') { event.preventDefault(); void (event.shiftKey ? redo() : undo()); return; }
         if (key === 'y') { event.preventDefault(); void redo(); return; }
         if (key === 'd') { event.preventDefault(); void duplicateSelected(); return; }
+        if (key === 'g') {
+          event.preventDefault();
+          void (event.shiftKey ? state.ungroupSelected() : state.groupSelected());
+          return;
+        }
         if (key === 'c') { event.preventDefault(); void copy(); return; }
         if (key === 'v') return; // ネイティブの paste イベントで処理（画像ペースト対応のため）
         if (key === 'a') { event.preventDefault(); state.setSelectedIds([...page.layerOrder]); return; }
@@ -178,7 +231,7 @@ export function EditorScreen() {
       if (event.key === 'ArrowUp') { event.preventDefault(); void nudgeSelected(0, -nudge); return; }
       if (event.key === 'ArrowDown') { event.preventDefault(); void nudgeSelected(0, nudge); return; }
 
-      const shortcut: Record<string, EditorTool> = { v: 'select', h: 'hand', t: 'text', r: 'rectangle', e: 'ellipse', c: 'ellipse', l: 'line' };
+      const shortcut: Record<string, EditorTool> = { v: 'select', h: 'hand', t: 'text', r: 'rectangle', e: 'ellipse', c: 'ellipse', l: 'line', b: 'brush' };
       if (shortcut[key]) { setTool(shortcut[key]!); return; }
       if (event.key === 'Escape') state.setSelectedIds([]);
     };
@@ -228,6 +281,7 @@ export function EditorScreen() {
           <button className="icon-button" onClick={() => void undo()} aria-label="取り消す"><UndoIcon size={17} /></button>
           <button className="icon-button" onClick={() => void redo()} aria-label="やり直す"><RedoIcon size={17} /></button>
         </div>
+        <TopbarAlignControls />
         <div className="save-indicator"><i className={connected ? 'online' : ''} /><span>{saveState === 'saving' ? '保存中…' : saveState === 'error' ? '要確認' : '保存済み'}</span></div>
         <button className="icon-button" onClick={toggleRightPanel} aria-label="インスペクタ表示"><SidebarIcon size={18} /></button>
         <div className="export-wrap">
@@ -261,6 +315,7 @@ export function EditorScreen() {
       </aside>
 
       <section className="workspace" aria-label="キャンバスワークスペース">
+        {tool === 'brush' && <div className="brush-toolbar glass-panel" aria-label="ブラシ設定"><BrushIcon size={16} /><label><span>色</span><input type="color" aria-label="ブラシの色" value={safeHex(brushColor)} onChange={(event) => setBrushColor(event.target.value)} /></label><label className="brush-width"><span>太さ</span><input type="range" aria-label="ブラシの太さ" min="1" max="80" value={brushWidth} onChange={(event) => setBrushWidth(Number(event.target.value))} /><b>{Math.round(brushWidth)} px</b></label></div>}
         <div className="workspace-scroll">
           <div className="canvas-surround"><CanvasStage key={page.id} document={page} /></div>
         </div>
@@ -365,16 +420,14 @@ function PropertiesPanel({ layers }: { layers: Layer[] }) {
   const patchLayer = useEditorStore((state) => state.patchLayer);
   const alignSelected = useEditorStore((state) => state.alignSelected);
   const duplicateSelected = useEditorStore((state) => state.duplicateSelected);
+  const groupSelected = useEditorStore((state) => state.groupSelected);
+  const ungroupSelected = useEditorStore((state) => state.ungroupSelected);
   const deleteSelected = useEditorStore((state) => state.deleteSelected);
   const reorderSelected = useEditorStore((state) => state.reorderSelected);
   const envelope = useEditorStore((state) => state.envelope);
   const activePageId = useEditorStore((state) => state.activePageId);
   if (!layers.length) return <div className="panel-empty"><CursorIcon size={24} /><strong>レイヤーを選択</strong><span>キャンバスまたはレイヤー一覧から選択すると、ここで数値を編集できます。</span></div>;
   const layer = layers[0]!;
-  const alignments: Array<[AlignmentMode, ReactNode, string]> = [
-    ['left', <AlignLeftIcon />, '左揃え'], ['horizontal-center', <AlignCenterXIcon />, '左右中央'], ['right', <AlignRightIcon />, '右揃え'],
-    ['top', <AlignTopIcon />, '上揃え'], ['vertical-center', <AlignCenterYIcon />, '上下中央'], ['bottom', <AlignBottomIcon />, '下揃え'],
-  ];
   const page = envelope && activePage({ envelope, activePageId });
   // クリップの基底（下の非クリップレイヤー）が無ければ ON にしても見た目が変わらないため無効化する。
   // すでに ON のものは基底が消えていても OFF に戻せるよう常に操作可能にしておく。
@@ -382,25 +435,114 @@ function PropertiesPanel({ layers }: { layers: Layer[] }) {
   const clipUnavailable = !layer.clipToBelow && !clipBase;
   return <>
     <section className="property-section"><div className="property-title"><span className="layer-type-dot" style={{ background: layerColor(layer) }} /><div><small>{layers.length > 1 ? `${layers.length} LAYERS` : LAYER_LABELS[layer.type]}</small><strong>{layers.length > 1 ? '複数選択' : layer.name}</strong></div></div></section>
-    <section className="property-section"><h3>配置</h3><div className="align-grid">{alignments.map(([mode, icon, label]) => <button key={mode} onClick={() => void alignSelected(mode)} title={label}>{icon}</button>)}</div><div className="field-grid two"><NumberField label="X" value={layer.x} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { x: value })} /><NumberField label="Y" value={layer.y} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { y: value })} /><NumberField label="W" value={layer.width} min={1} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { width: value })} /><NumberField label="H" value={layer.height} min={1} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { height: value })} /></div><NumberField label="回転" suffix="°" value={layer.rotation} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { rotation: value })} /></section>
+    <section className="property-section"><h3>配置</h3><div className="align-grid">{ALIGN_ACTIONS.map((action) => <button key={action.mode} disabled={layers.length < (action.minCount ?? 1)} onClick={() => void alignSelected(action.mode)} title={alignActionTitle(action, layers.length)}>{action.icon}</button>)}</div><div className="field-grid two"><NumberField label="X" value={layer.x} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { x: value })} /><NumberField label="Y" value={layer.y} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { y: value })} /><NumberField label="W" value={layer.width} min={layer.type === 'path' || layer.type === 'line' ? 0 : 1} disabled={layers.length > 1 || layer.locked || (layer.type === 'path' && layer.pathBounds.width === 0)} onCommit={(value) => void patchLayer(layer.id, { width: value })} /><NumberField label="H" value={layer.height} min={layer.type === 'path' || layer.type === 'line' ? 0 : 1} disabled={layers.length > 1 || layer.locked || (layer.type === 'path' && layer.pathBounds.height === 0)} onCommit={(value) => void patchLayer(layer.id, { height: value })} /></div><NumberField label="回転" suffix="°" value={layer.rotation} disabled={layers.length > 1 || layer.locked} onCommit={(value) => void patchLayer(layer.id, { rotation: value })} /></section>
     {layers.length === 1 && <LayerStyle layer={layer} />}
-    <section className="property-section"><h3>アレンジ</h3><div className="action-grid"><button onClick={() => void reorderSelected('front')}><BringFrontIcon />最前面</button><button onClick={() => void reorderSelected('back')}><SendBackIcon />最背面</button><button onClick={() => void duplicateSelected()}><CopyIcon />複製</button><button className="danger" onClick={() => void deleteSelected()}><TrashIcon />削除</button></div>{layers.length === 1 && <label className="style-head clip-head"><span>クリッピングマスク<small>{clipBase ? `「${clipBase.name}」の形で切り抜く` : '下のレイヤーの形で切り抜く'}</small></span><input className="macos-switch" type="checkbox" checked={!!layer.clipToBelow} disabled={layer.locked || clipUnavailable} onChange={() => void patchLayer(layer.id, { clipToBelow: !layer.clipToBelow })} /></label>}</section>
+    <section className="property-section"><h3>アレンジ</h3><div className="action-grid"><button onClick={() => void reorderSelected('front')}><BringFrontIcon />最前面</button><button onClick={() => void reorderSelected('back')}><SendBackIcon />最背面</button><button onClick={() => void duplicateSelected()}><CopyIcon />複製</button><button className="danger" onClick={() => void deleteSelected()}><TrashIcon />削除</button></div>{layers.length > 1 && <div className="group-action-grid"><button disabled={layers.some((item) => !!item.groupId || item.locked)} onClick={() => void groupSelected()}><LayersIcon size={14} />グループ化</button><button disabled={!layers.some((item) => !!item.groupId) || layers.some((item) => item.locked)} onClick={() => void ungroupSelected()}><CloseIcon size={14} />グループ解除</button></div>}{layers.length === 1 && <label className="style-head clip-head"><span>クリッピングマスク<small>{clipBase ? `「${clipBase.name}」の形で切り抜く` : '下のレイヤーの形で切り抜く'}</small></span><input className="macos-switch" type="checkbox" checked={!!layer.clipToBelow} disabled={layer.locked || clipUnavailable} onChange={() => void patchLayer(layer.id, { clipToBelow: !layer.clipToBelow })} /></label>}</section>
   </>;
 }
 
 function LayerStyle({ layer }: { layer: Layer }) {
   const patchLayer = useEditorStore((state) => state.patchLayer);
+  const textSelection = useEditorStore((state) => state.textSelection);
+  const setTextSelection = useEditorStore((state) => state.setTextSelection);
   const cutoutBusy = useEditorStore((state) => state.cutoutBusy);
   const cutoutSelected = useEditorStore((state) => state.cutoutSelected);
   return <section className="property-section"><h3>スタイル</h3>
     {layer.type === 'image' && <button className="cutout-button" disabled={cutoutBusy || layer.locked} onClick={() => void cutoutSelected()}><ScissorsIcon size={15} />{cutoutBusy ? '被写体を解析中…' : '被写体を切り抜く'}</button>}
+    {layer.type === 'image' && <ImageCropPanel layer={layer} />}
+    {layer.type === 'image' && <ImageOutlinePanel layer={layer} />}
     {layer.type === 'image' && <ImageAdjustPanel layer={layer} />}
-    {layer.type === 'text' && <><label className="textarea-field"><span>テキスト</span><textarea value={layer.text} disabled={layer.locked} onChange={(event) => void patchLayer(layer.id, { text: event.target.value })} /></label><div className="field-grid two"><NumberField label="サイズ" value={layer.fontSize} min={6} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { fontSize: value })} /><NumberField label="太さ" value={layer.fontWeight} min={100} max={900} step={100} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { fontWeight: value })} /></div><ColorField label="文字色" value={layer.fill} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { fill: value })} /><TextStylePanel layer={layer} /></>}
+    {layer.type === 'text' && <><label className="textarea-field"><span>テキスト</span><textarea
+      value={layer.text}
+      disabled={layer.locked}
+      onChange={(event) => void patchLayer(layer.id, remapTextMetadataForEdit(layer, event.target.value))}
+      onSelect={(event) => {
+        const target = event.currentTarget;
+        const start = graphemeIndexFromCodeUnitOffset(layer.text, target.selectionStart);
+        const end = graphemeIndexFromCodeUnitOffset(layer.text, target.selectionEnd);
+        setTextSelection({ layerId: layer.id, start, end });
+      }}
+    /></label><div className="field-grid two"><NumberField label="サイズ" value={layer.fontSize} min={6} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { fontSize: value })} /><NumberField label="太さ" value={layer.fontWeight} min={100} max={900} step={100} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { fontWeight: value })} /></div><ColorField label="文字色" value={layer.fill} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { fill: value })} />{textSelection?.layerId === layer.id && textSelection.end > textSelection.start && <TextRangeStylePanel layer={layer} start={textSelection.start} end={textSelection.end} />}<TextStylePanel layer={layer} /></>}
     {(layer.type === 'rectangle' || layer.type === 'ellipse') && <><ColorField label="塗り" value={layer.fill} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { fill: value })} /><ColorField label="線" value={layer.stroke} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { stroke: value })} /><NumberField label="線幅" value={layer.strokeWidth} min={0} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { strokeWidth: value })} />{layer.type === 'rectangle' && <NumberField label="角丸" value={layer.cornerRadius} min={0} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { cornerRadius: value })} />}</>}
     {layer.type === 'line' && <><ColorField label="線" value={layer.stroke} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { stroke: value })} /><NumberField label="線幅" value={layer.strokeWidth} min={1} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { strokeWidth: value })} /></>}
+    {layer.type === 'path' && <PathStyleFields layer={layer} />}
     {layer.type === 'shape' && <><ColorField label="塗り" value={layer.fill} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { fill: value })} /><ColorField label="線" value={layer.stroke} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { stroke: value })} /><NumberField label="線幅" value={layer.strokeWidth} min={0} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { strokeWidth: value })} />{layer.shape === 'star' && <div className="field-grid two"><NumberField label="頂点数" value={layer.pointCount ?? 5} min={3} max={24} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { pointCount: Math.round(value) })} /><NumberField label="内径比" suffix="%" value={Math.round((layer.innerRatio ?? 0.5) * 100)} min={10} max={90} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { innerRatio: value / 100 })} /></div>}</>}
+    <LayerEffectsPanel layer={layer} />
     <label className="range-field"><span>不透明度 <b>{Math.round(layer.opacity * 100)}%</b></span><input type="range" min="0" max="100" value={Math.round(layer.opacity * 100)} style={{ '--slider-fill': `${Math.round(layer.opacity * 100)}%` } as React.CSSProperties} disabled={layer.locked} onChange={(event) => void patchLayer(layer.id, { opacity: Number(event.target.value) / 100 })} /></label>
   </section>;
+}
+
+function PathStyleFields({ layer }: { layer: Extract<Layer, { type: 'path' }> }) {
+  const patchLayer = useEditorStore((state) => state.patchLayer);
+  const patch = (value: Record<string, unknown>) => void patchLayer(layer.id, value);
+  return <>
+    <ColorField label="線" value={layer.stroke} disabled={layer.locked} onChange={(value) => patch({ stroke: value })} />
+    <NumberField label="線幅" value={layer.strokeWidth} min={0.5} max={200} disabled={layer.locked} onCommit={(value) => patch({ strokeWidth: value })} />
+    <label className="style-head"><span>塗り</span><input className="macos-switch" type="checkbox" checked={layer.fill !== null} disabled={layer.locked} onChange={() => patch({ fill: layer.fill === null ? layer.stroke : null })} /></label>
+    {layer.fill !== null && <ColorField label="塗り色" value={layer.fill} disabled={layer.locked} onChange={(value) => patch({ fill: value })} />}
+    <div className="path-style-label">線端</div>
+    <div className="mini-segmented" role="group" aria-label="線端">
+      {(['butt', 'round', 'square'] as const).map((value) => <button key={value} className={layer.strokeLineCap === value ? 'active' : ''} disabled={layer.locked} onClick={() => patch({ strokeLineCap: value })}>{value === 'butt' ? 'フラット' : value === 'round' ? '丸' : '角'}</button>)}
+    </div>
+    <div className="path-style-label">線の角</div>
+    <div className="mini-segmented" role="group" aria-label="線の角">
+      {(['miter', 'round', 'bevel'] as const).map((value) => <button key={value} className={layer.strokeLineJoin === value ? 'active' : ''} disabled={layer.locked} onClick={() => patch({ strokeLineJoin: value })}>{value === 'miter' ? '尖り' : value === 'round' ? '丸' : '面取り'}</button>)}
+    </div>
+    {layer.fill !== null && <><div className="path-style-label">塗りルール</div><div className="mini-segmented cols-2" role="group" aria-label="塗りルール">
+      <button className={layer.fillRule === 'nonzero' ? 'active' : ''} disabled={layer.locked} onClick={() => patch({ fillRule: 'nonzero' })}>標準</button>
+      <button className={layer.fillRule === 'evenodd' ? 'active' : ''} disabled={layer.locked} onClick={() => patch({ fillRule: 'evenodd' })}>交互</button>
+    </div></>}
+  </>;
+}
+
+/** キャンバス編集中またはテキスト欄で選択した範囲だけ、色・太さを上書きする。 */
+function TextRangeStylePanel({ layer, start, end }: {
+  layer: Extract<Layer, { type: 'text' }>;
+  start: number;
+  end: number;
+}) {
+  const patchLayer = useEditorStore((state) => state.patchLayer);
+  const charStylesRef = useRef(layer.charStyles ?? {});
+  useEffect(() => { charStylesRef.current = layer.charStyles ?? {}; }, [layer.charStyles]);
+  const graphemes = splitGraphemes(layer.text);
+  const indexes = Array.from({ length: Math.max(0, Math.min(end, graphemes.length) - start) }, (_, offset) => start + offset)
+    .filter((index) => graphemes[index] !== '\n');
+  if (!indexes.length) return null;
+  const fills = indexes.map((index) => layer.charStyles?.[String(index)]?.fill ?? layer.fill);
+  const weights = indexes.map((index) => layer.charStyles?.[String(index)]?.fontWeight ?? layer.fontWeight);
+  const fill = fills.every((value) => value === fills[0]) ? fills[0]! : layer.fill;
+  const weight = weights.every((value) => value === weights[0]) ? weights[0]! : layer.fontWeight;
+
+  const update = (value: { fill?: string; fontWeight?: number }, reset = false) => {
+    // 連続操作がサーバー応答より速くても、直前の変更を上書きしない。
+    const charStyles = structuredClone(charStylesRef.current);
+    indexes.forEach((index) => {
+      const key = String(index);
+      if (reset) {
+        delete charStyles[key];
+        return;
+      }
+      const next = { ...(charStyles[key] ?? {}) };
+      if (value.fill !== undefined) {
+        if (value.fill === layer.fill) delete next.fill;
+        else next.fill = value.fill;
+      }
+      if (value.fontWeight !== undefined) {
+        if (value.fontWeight === layer.fontWeight) delete next.fontWeight;
+        else next.fontWeight = value.fontWeight;
+      }
+      if (Object.keys(next).length) charStyles[key] = next;
+      else delete charStyles[key];
+    });
+    charStylesRef.current = charStyles;
+    void patchLayer(layer.id, { charStyles });
+  };
+
+  return <div className="style-group text-range-style">
+    <div className="style-head"><span>選択文字の書式<small>{start + 1}–{Math.min(end, graphemes.length)}文字目</small></span><button className="text-button" disabled={layer.locked} onClick={() => update({}, true)}>解除</button></div>
+    <ColorField label="選択文字色" value={fill} disabled={layer.locked} onChange={(value) => update({ fill: value })} />
+    <div className="field-grid"><NumberField label="選択文字の太さ" value={weight} min={100} max={900} step={100} disabled={layer.locked} onCommit={(value) => update({ fontWeight: Math.round(value / 100) * 100 })} /></div>
+  </div>;
 }
 
 function LayersPanel() {
@@ -415,11 +557,31 @@ function LayersPanel() {
   return <div className="layer-list" role="tree" aria-label="レイヤー一覧">{order.map((id) => {
     const layer = page.layers[id]!;
     const selected = selectedIds.includes(id);
-    return <div key={id} role="treeitem" aria-selected={selected} draggable={!layer.locked} className={`layer-row ${selected ? 'selected' : ''} ${!layer.visible ? 'is-hidden' : ''} ${layer.clipToBelow ? 'clipped' : ''}`} onClick={(event) => setSelectedIds(event.shiftKey ? Array.from(new Set([...selectedIds, id])) : [id])} onDragStart={(event) => event.dataTransfer.setData('text/layer-id', id)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
+    return <div key={id} role="treeitem" aria-selected={selected} draggable={!layer.locked} className={`layer-row ${selected ? 'selected' : ''} ${!layer.visible ? 'is-hidden' : ''} ${layer.clipToBelow ? 'clipped' : ''} ${layer.groupId ? 'is-grouped' : ''}`} onClick={(event) => setSelectedIds(event.shiftKey ? Array.from(new Set([...selectedIds, id])) : [id], { expandGroups: !(event.metaKey || event.ctrlKey), preserveTab: true })} onDragStart={(event) => event.dataTransfer.setData('text/layer-id', id)} onDragOver={(event) => event.preventDefault()} onDrop={(event) => {
       event.preventDefault(); const movingId = event.dataTransfer.getData('text/layer-id'); if (!movingId || movingId === id) return;
-      void applyCommands([{ type: 'layer.reorder', pageId: page.id, layerIds: [movingId], toIndex: page.layerOrder.indexOf(id) }], [movingId]);
-    }}><span className="drag-handle"><GripIcon size={12} /></span><span className="layer-thumbnail" style={{ color: layerColor(layer) }}>{layer.type === 'text' ? <TextIcon /> : layer.type === 'ellipse' ? <EllipseIcon /> : layer.type === 'line' ? <LineIcon /> : layer.type === 'image' ? <ImageIcon /> : layer.type === 'shape' ? <ShapesIcon /> : <RectIcon />}</span><input value={layer.name} onClick={(event) => event.stopPropagation()} onChange={(event) => void patchLayer(id, { name: event.target.value || LAYER_LABELS[layer.type] })} aria-label={`${layer.name}の名前`} /><button onClick={(event) => { event.stopPropagation(); void patchLayer(id, { visible: !layer.visible }); }} aria-label={layer.visible ? '非表示にする' : '表示する'}>{layer.visible ? <EyeIcon /> : <EyeOffIcon />}</button><button onClick={(event) => { event.stopPropagation(); void patchLayer(id, { locked: !layer.locked }); }} aria-label={layer.locked ? 'ロック解除' : 'ロック'}>{layer.locked ? <LockIcon /> : <UnlockIcon />}</button></div>;
+      const movingIds = expandGroupedLayerIds(page, [movingId]);
+      void applyCommands([{ type: 'layer.reorder', pageId: page.id, layerIds: movingIds, toIndex: page.layerOrder.indexOf(id) }], movingIds);
+    }}><span className="drag-handle"><GripIcon size={12} /></span><span className="layer-thumbnail" style={{ color: layerColor(layer) }}>{layer.type === 'text' ? <TextIcon /> : layer.type === 'ellipse' ? <EllipseIcon /> : layer.type === 'line' ? <LineIcon /> : layer.type === 'path' ? <BrushIcon /> : layer.type === 'image' ? <ImageIcon /> : layer.type === 'shape' ? <ShapesIcon /> : <RectIcon />}</span>{layer.groupId && <span className="group-badge" title="グループ化済み" aria-label="グループ化済み">G</span>}<input value={layer.name} onClick={(event) => event.stopPropagation()} onChange={(event) => void patchLayer(id, { name: event.target.value || LAYER_LABELS[layer.type] })} aria-label={`${layer.name}の名前`} /><button onClick={(event) => { event.stopPropagation(); void patchLayer(id, { visible: !layer.visible }); }} aria-label={layer.visible ? '非表示にする' : '表示する'}>{layer.visible ? <EyeIcon /> : <EyeOffIcon />}</button><button onClick={(event) => { event.stopPropagation(); void patchLayer(id, { locked: !layer.locked }); }} aria-label={layer.locked ? 'ロック解除' : 'ロック'}>{layer.locked ? <LockIcon /> : <UnlockIcon />}</button></div>;
   })}{!order.length && <div className="panel-empty"><LayersIcon size={23} /><strong>まだレイヤーがありません</strong><span>左のツールから追加してください。</span></div>}</div>;
+}
+
+function FontFamilyField({ layer }: { layer: Extract<Layer, { type: 'text' }> }) {
+  const patchLayer = useEditorStore((state) => state.patchLayer);
+  const [draft, setDraft] = useState(layer.fontFamily);
+  useEffect(() => setDraft(layer.fontFamily), [layer.fontFamily]);
+  const commit = () => {
+    const value = draft.trim();
+    if (!value) setDraft(layer.fontFamily);
+    else if (value !== layer.fontFamily) void patchLayer(layer.id, { fontFamily: value });
+  };
+  return <label className="font-family-field"><span>フォント<small>{FONT_LABELS[draft] ?? '端末に導入済みのCSSフォント名'}</small></span><input
+    list="layer-studio-font-options"
+    value={draft}
+    disabled={layer.locked}
+    onChange={(event) => setDraft(event.target.value)}
+    onBlur={commit}
+    onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
+  /><datalist id="layer-studio-font-options">{FONT_OPTIONS.map((family) => <option key={family} value={family}>{FONT_LABELS[family]}</option>)}</datalist></label>;
 }
 
 function TextStylePanel({ layer }: { layer: Extract<Layer, { type: 'text' }> }) {
@@ -429,13 +591,8 @@ function TextStylePanel({ layer }: { layer: Extract<Layer, { type: 'text' }> }) 
   const strokes = layer.strokes ?? [];
   const gradient = layer.gradient;
   const glow = layer.outerGlow;
-  const shadow = layer.dropShadow;
   return <>
-    <div className="mini-segmented cols-2" role="group" aria-label="フォント">
-      {(['Noto Sans JP', 'Noto Serif JP'] as const).map((family) => (
-        <button key={family} className={layer.fontFamily === family ? 'active' : ''} disabled={layer.locked} onClick={() => patch({ fontFamily: family })}>{FONT_LABELS[family]}</button>
-      ))}
-    </div>
+    <FontFamilyField layer={layer} />
     <div className="mini-segmented" role="group" aria-label={vertical ? '縦書きの揃え' : 'テキストの揃え'}>
       {vertical
         ? (['top', 'center', 'bottom'] as const).map((mode) => (
@@ -477,16 +634,60 @@ function TextStylePanel({ layer }: { layer: Extract<Layer, { type: 'text' }> }) 
       </>}
     </div>
 
+  </>;
+}
+
+const BLEND_MODES: Array<{ value: BlendMode; label: string }> = [
+  { value: 'normal', label: '通常' },
+  { value: 'multiply', label: '乗算' },
+  { value: 'screen', label: 'スクリーン' },
+  { value: 'overlay', label: 'オーバーレイ' },
+];
+
+/** 全レイヤー共通の描画モードとドロップシャドウ。 */
+function LayerEffectsPanel({ layer }: { layer: Layer }) {
+  const patchLayer = useEditorStore((state) => state.patchLayer);
+  const patch = (value: Record<string, unknown>) => void patchLayer(layer.id, value);
+  const shadow = layer.dropShadow;
+  const shadowRef = useRef(shadow);
+  useEffect(() => { shadowRef.current = shadow; }, [shadow]);
+  const patchShadow = (value: Partial<NonNullable<Layer['dropShadow']>>) => {
+    const current = shadowRef.current ?? {
+      enabled: false,
+      color: '#000000',
+      offsetX: 3,
+      offsetY: 3,
+      blur: 6,
+      opacity: 0.5,
+    };
+    const next = { ...current, ...value };
+    shadowRef.current = next;
+    patch({ dropShadow: next });
+  };
+  return <>
     <div className="style-group">
-      <label className="style-head"><span>ドロップシャドウ</span><input className="macos-switch" type="checkbox" checked={!!shadow?.enabled} disabled={layer.locked} onChange={() => patch({ dropShadow: shadow?.enabled ? { ...shadow, enabled: false } : { enabled: true, color: shadow?.color ?? '#000000', offsetX: shadow?.offsetX ?? 3, offsetY: shadow?.offsetY ?? 3, blur: shadow?.blur ?? 6, opacity: shadow?.opacity ?? 0.5 } })} /></label>
+      <label className="select-field">
+        <span>描画モード</span>
+        <select
+          aria-label="描画モード"
+          value={layer.blendMode ?? 'normal'}
+          disabled={layer.locked}
+          onChange={(event) => patch({ blendMode: event.target.value as BlendMode })}
+        >
+          {BLEND_MODES.map((mode) => <option key={mode.value} value={mode.value}>{mode.label}</option>)}
+        </select>
+      </label>
+    </div>
+    <div className="style-group">
+      <label className="style-head"><span>ドロップシャドウ</span><input className="macos-switch" type="checkbox" checked={!!shadow?.enabled} disabled={layer.locked} onChange={() => patchShadow({ enabled: !shadowRef.current?.enabled })} /></label>
       {shadow?.enabled && <>
-        <ColorField label="色" value={shadow.color} disabled={layer.locked} onChange={(value) => patch({ dropShadow: { ...shadow, color: value } })} />
+        <ColorField label="色" value={shadow.color} disabled={layer.locked} onChange={(value) => patchShadow({ color: value })} />
         <div className="field-grid two" style={{ marginTop: 8 }}>
-          <NumberField label="X" value={shadow.offsetX} min={TEXT_LIMITS.effectOffset.min} max={TEXT_LIMITS.effectOffset.max} disabled={layer.locked} onCommit={(value) => patch({ dropShadow: { ...shadow, offsetX: value } })} />
-          <NumberField label="Y" value={shadow.offsetY} min={TEXT_LIMITS.effectOffset.min} max={TEXT_LIMITS.effectOffset.max} disabled={layer.locked} onCommit={(value) => patch({ dropShadow: { ...shadow, offsetY: value } })} />
+          <NumberField label="X" value={shadow.offsetX} min={TEXT_LIMITS.effectOffset.min} max={TEXT_LIMITS.effectOffset.max} disabled={layer.locked} onCommit={(value) => patchShadow({ offsetX: value })} />
+          <NumberField label="Y" value={shadow.offsetY} min={TEXT_LIMITS.effectOffset.min} max={TEXT_LIMITS.effectOffset.max} disabled={layer.locked} onCommit={(value) => patchShadow({ offsetY: value })} />
         </div>
-        <div className="field-grid"><NumberField label="ぼかし" value={shadow.blur} min={TEXT_LIMITS.effectBlur.min} max={TEXT_LIMITS.effectBlur.max} disabled={layer.locked} onCommit={(value) => patch({ dropShadow: { ...shadow, blur: value } })} /></div>
-        <DeferredOpacityRange value={shadow.opacity} disabled={layer.locked} onCommit={(value) => patch({ dropShadow: { ...shadow, opacity: value } })} />
+        <div className="field-grid"><NumberField label="ぼかし" value={shadow.blur} min={TEXT_LIMITS.effectBlur.min} max={TEXT_LIMITS.effectBlur.max} disabled={layer.locked} onCommit={(value) => patchShadow({ blur: value })} /></div>
+        <DeferredOpacityRange value={shadow.opacity} disabled={layer.locked} onCommit={(value) => patchShadow({ opacity: value })} />
       </>}
     </div>
   </>;
@@ -498,6 +699,52 @@ const ADJUSTMENT_FIELDS: Array<{ key: keyof ImageAdjustments; label: string }> =
   { key: 'saturation', label: '彩度' },
   { key: 'temperature', label: '色温度' },
 ];
+
+/** フレームを満たす非破壊クロップ。元画像は変更せず、焦点とズームだけを保存する。 */
+function ImageCropPanel({ layer }: { layer: Extract<Layer, { type: 'image' }> }) {
+  const patchLayer = useEditorStore((state) => state.patchLayer);
+  const crop = layer.crop;
+  const patchCrop = (patch: Partial<NonNullable<typeof crop>>) => {
+    const current = crop ?? { focalX: 0.5, focalY: 0.5, zoom: 1 };
+    void patchLayer(layer.id, { crop: { ...current, ...patch } });
+  };
+  return (
+    <div className="style-group">
+      <label className="style-head"><span>フレームに合わせて切り抜く</span><input
+        className="macos-switch"
+        type="checkbox"
+        checked={!!crop}
+        disabled={layer.locked}
+        onChange={() => void patchLayer(layer.id, { crop: crop ? null : { focalX: 0.5, focalY: 0.5, zoom: 1 } })}
+      /></label>
+      {crop && <>
+        <CropSlider label="ズーム" value={Math.round(crop.zoom * 100)} min={100} max={1000} suffix="%" disabled={layer.locked} onCommit={(value) => patchCrop({ zoom: value / 100 })} />
+        <CropSlider label="左右の焦点" value={Math.round(crop.focalX * 100)} min={0} max={100} suffix="%" disabled={layer.locked} onCommit={(value) => patchCrop({ focalX: value / 100 })} />
+        <CropSlider label="上下の焦点" value={Math.round(crop.focalY * 100)} min={0} max={100} suffix="%" disabled={layer.locked} onCommit={(value) => patchCrop({ focalY: value / 100 })} />
+        <button className="cutout-button subtle" disabled={layer.locked} onClick={() => void patchLayer(layer.id, { crop: { focalX: 0.5, focalY: 0.5, zoom: 1 } })}><UndoIcon size={13} />クロップを中央に戻す</button>
+      </>}
+    </div>
+  );
+}
+
+function ImageOutlinePanel({ layer }: { layer: Extract<Layer, { type: 'image' }> }) {
+  const patchLayer = useEditorStore((state) => state.patchLayer);
+  const outline = layer.outline;
+  return <div className="style-group">
+    <label className="style-head"><span>ステッカー縁取り<small>透明部分の輪郭に沿って外側へ追加</small></span><input
+      className="macos-switch"
+      type="checkbox"
+      checked={!!outline?.enabled}
+      disabled={layer.locked}
+      onChange={() => void patchLayer(layer.id, {
+        outline: outline?.enabled
+          ? { ...outline, enabled: false }
+          : { enabled: true, color: outline?.color ?? '#ffffff', width: outline?.width ?? 12 },
+      })}
+    /></label>
+    {outline?.enabled && <><ColorField label="縁取り色" value={outline.color} disabled={layer.locked} onChange={(value) => void patchLayer(layer.id, { outline: { ...outline, color: value } })} /><div className="field-grid"><NumberField label="縁取り幅" value={outline.width} min={0.5} max={40} step={0.5} disabled={layer.locked} onCommit={(value) => void patchLayer(layer.id, { outline: { ...outline, width: value } })} /></div></>}
+  </div>;
+}
 
 /** Lightroom 風レタッチ。値はレイヤーの adjustments に保存され、書き出しにも同じ補正が乗る。 */
 function ImageAdjustPanel({ layer }: { layer: Extract<Layer, { type: 'image' }> }) {
@@ -569,6 +816,32 @@ function AdjustmentSlider({ label, value, onCommit, disabled }: { label: string;
         value={draft}
         aria-label={label}
         style={{ '--slider-fill': `${(draft + 100) / 2}%` } as React.CSSProperties}
+        disabled={disabled}
+        onChange={(event) => setDraft(Number(event.target.value))}
+        onPointerUp={commit}
+        onBlur={commit}
+        onKeyUp={(event) => { if (event.key.startsWith('Arrow')) commit(); }}
+      />
+    </label>
+  );
+}
+
+function CropSlider({ label, value, min, max, suffix, onCommit, disabled }: { label: string; value: number; min: number; max: number; suffix: string; onCommit: (value: number) => void; disabled?: boolean | undefined }) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  const commit = () => { if (draft !== value) onCommit(draft); };
+  const fill = ((draft - min) / Math.max(1, max - min)) * 100;
+  return (
+    <label className="range-field adjust-field">
+      <span>{label} <b>{Math.round(draft)}{suffix}</b></span>
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={1}
+        value={draft}
+        aria-label={label}
+        style={{ '--slider-fill': `${fill}%` } as React.CSSProperties}
         disabled={disabled}
         onChange={(event) => setDraft(Number(event.target.value))}
         onPointerUp={commit}

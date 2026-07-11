@@ -58,6 +58,14 @@ export function ArrowLeftIcon(props: IconProps) {
   return <Icon {...props}><path d="M15.8 10H4.4M9 5.4 4.4 10 9 14.6" /></Icon>;
 }
 
+export function ArchiveIcon(props: IconProps) {
+  return <Icon {...props}><path d="M3.4 6.1h13.2v10.1H3.4zM2.7 3.8h14.6v2.3H2.7zM7.4 9.3h5.2" /></Icon>;
+}
+
+export function RestoreIcon(props: IconProps) {
+  return <Icon {...props}><path d="M4.1 7.1V3.9M4.1 3.9h3.2M4.3 4.2A6.4 6.4 0 1 1 3.8 13M10 6.5v4l2.7 1.6" /></Icon>;
+}
+
 export function ChevronDownIcon(props: IconProps) {
   return <Icon {...props}><path d="m5.6 7.9 4.4 4.4 4.4-4.4" /></Icon>;
 }
@@ -171,6 +179,15 @@ export function EllipseIcon(props: IconProps) {
 
 export function LineIcon(props: IconProps) {
   return <Icon {...props}><path d="M4.2 15.8 15.8 4.2" /></Icon>;
+}
+
+export function BrushIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="m12.9 3.2 3.9 3.9-7.2 7.2-4.4.9.9-4.4Z" />
+      <path d="M5.2 15.2c-.8 1.4-1.9 1.7-3 1.5.8-.8 1-1.8 1.3-2.7.3-.9 1.1-1.4 2-1.4" />
+    </Icon>
+  );
 }
 
 export function ImageIcon(props: IconProps) {
@@ -303,6 +320,14 @@ export function AlignCenterYIcon(props: IconProps) {
 
 export function AlignBottomIcon(props: IconProps) {
   return <Icon {...props}><AlignBars line="M3.2 16h13.6" bars={[{ x: 5.6, y: 5.1, w: 2.9, h: 9.2 }, { x: 11.5, y: 8.7, w: 2.9, h: 5.6 }]} /></Icon>;
+}
+
+export function DistributeHorizontalIcon(props: IconProps) {
+  return <Icon {...props}><AlignBars line="M4 3.2v13.6M16 3.2v13.6" bars={[{ x: 8.55, y: 5.9, w: 2.9, h: 8.2 }]} /></Icon>;
+}
+
+export function DistributeVerticalIcon(props: IconProps) {
+  return <Icon {...props}><AlignBars line="M3.2 4h13.6M3.2 16h13.6" bars={[{ x: 5.9, y: 8.55, w: 8.2, h: 2.9 }]} /></Icon>;
 }
 
 export function ShapesIcon(props: IconProps) {

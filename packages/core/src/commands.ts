@@ -42,6 +42,25 @@ const editorCommandUnionSchema = z.discriminatedUnion('type', [
     patch: z.record(z.unknown()),
   }),
   z.object({
+    type: z.literal('layer.patchMany'),
+    pageId: uuidSchema.optional(),
+    patches: z.array(z.object({
+      layerId: uuidSchema,
+      patch: z.record(z.unknown()),
+    })).min(1).max(500),
+  }),
+  z.object({
+    type: z.literal('layer.group'),
+    pageId: uuidSchema.optional(),
+    layerIds: z.array(uuidSchema).min(2).max(500),
+    groupId: uuidSchema,
+  }),
+  z.object({
+    type: z.literal('layer.ungroup'),
+    pageId: uuidSchema.optional(),
+    groupIds: z.array(uuidSchema).min(1).max(500),
+  }),
+  z.object({
     type: z.literal('layer.delete'),
     pageId: uuidSchema.optional(),
     layerIds: z.array(uuidSchema).min(1),
@@ -77,6 +96,16 @@ export const editorCommandSchema = editorCommandUnionSchema.superRefine((value, 
       code: z.ZodIssueCode.custom,
       message: 'layerIds and newIds must have the same length',
     });
+  }
+  const ids = value.type === 'layer.patchMany'
+    ? value.patches.map((item) => item.layerId)
+    : value.type === 'layer.group'
+      ? value.layerIds
+      : value.type === 'layer.ungroup'
+        ? value.groupIds
+        : undefined;
+  if (ids && new Set(ids).size !== ids.length) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: `${value.type} contains duplicate ids` });
   }
 });
 
@@ -140,6 +169,13 @@ function assertPageInvariants(document: DocumentV1, page: DesignPage): void {
   }
   for (const layer of Object.values(page.layers)) {
     if (layer.type === 'image' && !document.assets[layer.assetId]) throw new DomainError(`Image asset not found: ${layer.assetId}`, 'INVARIANT_VIOLATION');
+  }
+  const groupCounts = new Map<string, number>();
+  for (const layer of Object.values(page.layers)) {
+    if (layer.groupId) groupCounts.set(layer.groupId, (groupCounts.get(layer.groupId) ?? 0) + 1);
+  }
+  for (const [groupId, count] of groupCounts) {
+    if (count < 2) throw new DomainError(`Group must contain at least 2 layers: ${groupId}`, 'INVARIANT_VIOLATION');
   }
 }
 
@@ -211,6 +247,39 @@ function alignLayers(page: DesignPage, command: Extract<EditorCommand, { type: '
   }
 }
 
+/** layer.patch と layer.patchMany が同じロック・型検証を通る唯一の実装。 */
+function applyLayerPatch(page: DesignPage, layerId: string, patch: Record<string, unknown>): void {
+  const layer = requireLayer(page, layerId);
+  if (layer.locked) {
+    const invalidKey = Object.keys(patch).find((key) => !editableWhileLocked.has(key));
+    if (invalidKey) assertUnlocked(layer, 'modified');
+  }
+  if ('id' in patch || 'type' in patch || 'groupId' in patch) {
+    throw new DomainError('Layer id, type, and groupId cannot be patched', 'INVALID_COMMAND');
+  }
+  if (layer.type === 'path') {
+    if (layer.pathBounds.width === 0 && patch.width !== undefined && patch.width !== 0) {
+      throw new DomainError('A vertical path has no scalable source width', 'INVALID_COMMAND');
+    }
+    if (layer.pathBounds.height === 0 && patch.height !== undefined && patch.height !== 0) {
+      throw new DomainError('A horizontal path has no scalable source height', 'INVALID_COMMAND');
+    }
+  }
+  const parsed = layerSchema.safeParse({ ...layer, ...patch });
+  if (!parsed.success) {
+    throw new DomainError(parsed.error.issues[0]?.message ?? 'Invalid layer patch', 'INVALID_COMMAND');
+  }
+  page.layers[layerId] = parsed.data;
+}
+
+/** 削除などで1レイヤーだけ残ったgroupIdを解除し、常に2件以上の不変条件を保つ。 */
+function removeSingletonGroups(page: DesignPage, groupIds: Iterable<string>): void {
+  for (const groupId of groupIds) {
+    const members = Object.values(page.layers).filter((layer) => layer.groupId === groupId);
+    if (members.length === 1) delete members[0]!.groupId;
+  }
+}
+
 function applyCommand(document: DocumentV1, command: EditorCommand): void {
   const page = command.type.startsWith('layer.') || command.type === 'document.patch'
     ? commandPage(document, 'pageId' in command ? command.pageId : undefined)
@@ -242,45 +311,68 @@ function applyCommand(document: DocumentV1, command: EditorCommand): void {
       return;
     }
     case 'layer.patch': {
-      const layer = requireLayer(page!, command.layerId);
-      if (layer.locked) {
-        const invalidKey = Object.keys(command.patch).find((key) => !editableWhileLocked.has(key));
-        if (invalidKey) assertUnlocked(layer, 'modified');
-      }
-      if ('id' in command.patch || 'type' in command.patch) {
-        throw new DomainError('Layer id and type cannot be patched', 'INVALID_COMMAND');
-      }
-      const merged = { ...layer, ...command.patch };
-      const parsed = layerSchema.safeParse(merged);
-      if (!parsed.success) {
-        throw new DomainError(parsed.error.issues[0]?.message ?? 'Invalid layer patch', 'INVALID_COMMAND');
-      }
-      page!.layers[command.layerId] = parsed.data;
+      applyLayerPatch(page!, command.layerId, command.patch);
       return;
     }
-    case 'layer.delete':
+    case 'layer.patchMany':
+      command.patches.forEach(({ layerId, patch }) => applyLayerPatch(page!, layerId, patch));
+      return;
+    case 'layer.group': {
+      if (Object.values(page!.layers).some((layer) => layer.groupId === command.groupId)) {
+        throw new DomainError(`Group id already exists: ${command.groupId}`, 'INVALID_COMMAND');
+      }
+      const layers = command.layerIds.map((id) => requireLayer(page!, id));
+      layers.forEach((layer) => assertUnlocked(layer, 'grouped'));
+      const grouped = layers.find((layer) => layer.groupId);
+      if (grouped) throw new DomainError(`Layer is already grouped: ${grouped.id}`, 'INVALID_COMMAND');
+      layers.forEach((layer) => { layer.groupId = command.groupId; });
+      return;
+    }
+    case 'layer.ungroup': {
+      const requested = new Set(command.groupIds);
+      const layers = Object.values(page!.layers).filter((layer) => layer.groupId && requested.has(layer.groupId));
+      const found = new Set(layers.map((layer) => layer.groupId));
+      const missing = command.groupIds.find((groupId) => !found.has(groupId));
+      if (missing) throw new DomainError(`Group not found: ${missing}`, 'NOT_FOUND');
+      layers.forEach((layer) => assertUnlocked(layer, 'ungrouped'));
+      layers.forEach((layer) => { delete layer.groupId; });
+      return;
+    }
+    case 'layer.delete': {
+      const affectedGroups = new Set(command.layerIds.map((id) => requireLayer(page!, id).groupId).filter((id): id is string => Boolean(id)));
       command.layerIds.forEach((id) => assertUnlocked(requireLayer(page!, id), 'deleted'));
       command.layerIds.forEach((id) => { delete page!.layers[id]; });
       page!.layerOrder = page!.layerOrder.filter((id) => !command.layerIds.includes(id));
+      removeSingletonGroups(page!, affectedGroups);
       return;
-    case 'layer.duplicate':
-      command.layerIds.forEach((id, index) => {
+    }
+    case 'layer.duplicate': {
+      const pairs = command.layerIds.map((id, index) => {
         const source = requireLayer(page!, id);
         const newId = command.newIds[index];
-        if (!newId || page!.layers[newId]) {
+        if (!newId || page!.layers[newId] || command.newIds.indexOf(newId) !== index) {
           throw new DomainError(`Invalid duplicate id: ${newId ?? 'missing'}`, 'INVALID_COMMAND');
         }
+        return { source, newId };
+      });
+      const idMap = new Map(pairs.map(({ source, newId }) => [source.id, newId]));
+      pairs.forEach(({ source, newId }) => {
         const duplicate = structuredClone(source);
         duplicate.id = newId;
         duplicate.name = `${source.name} のコピー`;
         duplicate.x += command.offset;
         duplicate.y += command.offset;
         duplicate.locked = false;
+        delete duplicate.groupId;
         page!.layers[newId] = duplicate;
-        const sourceIndex = page!.layerOrder.indexOf(id);
-        page!.layerOrder.splice(sourceIndex + 1, 0, newId);
       });
+      // 複製を原本ごとに挟むと「基底, 基底コピー, クリップ」の順になり、元クリップの
+      // 参照先が変わる。選択範囲の直後へ1ブロックで置き、内部の重なり順を維持する。
+      const orderedSources = page!.layerOrder.filter((id) => idMap.has(id));
+      const insertAfter = Math.max(...orderedSources.map((id) => page!.layerOrder.indexOf(id))) + 1;
+      page!.layerOrder.splice(insertAfter, 0, ...orderedSources.map((id) => idMap.get(id)!));
       return;
+    }
     case 'layer.reorder': {
       command.layerIds.forEach((id) => assertUnlocked(requireLayer(page!, id), 'reordered'));
       const moving = page!.layerOrder.filter((id) => command.layerIds.includes(id));
@@ -329,7 +421,7 @@ export function applyCommandBatch(document: DocumentV1, commands: EditorCommand[
 }
 
 export function validateDocument(document: unknown): DocumentV1 {
-  // v1→v2 マイグレーションは documentSchema の z.preprocess が行う（types.ts の migrateLegacyDocument）
+  // 旧形式→現行形式のマイグレーションは documentSchema の z.preprocess が行う。
   const parsed = documentSchema.parse(document);
   assertInvariants(parsed);
   return parsed;

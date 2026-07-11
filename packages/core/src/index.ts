@@ -4,4 +4,6 @@ export * from './commands.js';
 export * from './color.js';
 export * from './factories.js';
 export * from './geometry.js';
+export * from './groups.js';
+export * from './image.js';
 export * from './text.js';

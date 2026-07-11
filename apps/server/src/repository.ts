@@ -15,6 +15,8 @@ type DocumentRow = {
   snapshot_json: string;
 };
 
+export type ListedDocument = DocumentEnvelope & { archivedAt: string | null };
+
 type HistoryRow = {
   position: number;
   command_id: string;
@@ -95,6 +97,10 @@ export class StudioRepository {
         created_at TEXT NOT NULL
       );
     `);
+    const documentColumns = this.database.prepare('PRAGMA table_info(documents)').all() as Array<{ name: string }>;
+    if (!documentColumns.some((column) => column.name === 'archived_at')) {
+      this.database.exec('ALTER TABLE documents ADD COLUMN archived_at TEXT');
+    }
   }
 
   close(): void {
@@ -117,11 +123,21 @@ export class StudioRepository {
     return { revision: 0, document: parsed };
   }
 
-  listDocuments(): DocumentEnvelope[] {
+  listDocuments(archived = false): ListedDocument[] {
     const rows = this.database.prepare(`
-      SELECT revision, snapshot_json FROM documents ORDER BY updated_at DESC
-    `).all() as Array<Pick<DocumentRow, 'revision' | 'snapshot_json'>>;
-    return rows.map(envelope);
+      SELECT revision, snapshot_json, archived_at
+      FROM documents
+      WHERE archived_at IS ${archived ? 'NOT NULL' : 'NULL'}
+      ORDER BY ${archived ? 'archived_at' : 'updated_at'} DESC
+    `).all() as Array<Pick<DocumentRow, 'revision' | 'snapshot_json'> & { archived_at: string | null }>;
+    return rows.map((row) => ({ ...envelope(row), archivedAt: row.archived_at }));
+  }
+
+  setDocumentArchived(id: string, archived: boolean): ListedDocument {
+    const archivedAt = archived ? new Date().toISOString() : null;
+    const result = this.database.prepare('UPDATE documents SET archived_at = ? WHERE id = ?').run(archivedAt, id);
+    if (result.changes === 0) throw new ApiError(404, 'NOT_FOUND', `Document not found: ${id}`);
+    return { ...this.getDocument(id), archivedAt };
   }
 
   getDocument(id: string): DocumentEnvelope {

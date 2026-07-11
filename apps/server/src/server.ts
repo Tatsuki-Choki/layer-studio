@@ -53,6 +53,8 @@ const historyBodySchema = z.object({
   commandId: uuidSchema.optional(),
 });
 
+const archiveBodySchema = z.object({ archived: z.boolean() });
+
 /* ---- 被写体切り抜き（RMBG-1.4・サーバー内推論、モデルは初回のみ取得しキャッシュ） ---- */
 
 let rmbgSession: Promise<{ model: any; processor: any; RawImage: any }> | undefined;
@@ -136,7 +138,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
 
   app.options('*', async (_request, reply) => reply.code(204).send());
 
-  app.get('/api/v1/documents', async () => ({ documents: repository.listDocuments() }));
+  app.get<{ Querystring: { archived?: string } }>('/api/v1/documents', async (request) => ({
+    documents: repository.listDocuments(request.query.archived === 'true'),
+  }));
 
   app.post('/api/v1/documents', async (request, reply) => {
     const body = createDocumentBodySchema.parse(request.body ?? {});
@@ -160,6 +164,12 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Fas
     for (const socket of sockets.get(id) ?? []) socket.close(1000, 'Document deleted');
     sockets.delete(id);
     return reply.code(204).send();
+  });
+
+  app.post<{ Params: { id: string } }>('/api/v1/documents/:id/archive', async (request) => {
+    const id = uuidSchema.parse(request.params.id);
+    const body = archiveBodySchema.parse(request.body);
+    return repository.setDocumentArchived(id, body.archived);
   });
 
   app.post<{ Params: { id: string } }>('/api/v1/documents/:id/commands', async (request) => {
@@ -476,7 +486,7 @@ async function exportProject(document: DocumentV1, store: AssetStore): Promise<P
   }
   return projectBundleSchema.parse({
     format: 'layer-studio-project',
-    version: 2,
+    version: 3,
     document,
     assetData,
   });

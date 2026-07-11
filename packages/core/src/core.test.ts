@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
-import { applyCommandBatch, createDocument, createLayer, DomainError, hasImageAdjustments, imageAdjustmentsMatrix, validateDocument } from './index.js';
+import { applyCommandBatch, clipBaseFor, createDocument, createLayer, DomainError, expandGroupedLayerIds, fontFamilyStack, graphemeIndexFromCodeUnitOffset, hasImageAdjustments, hasLockedGroupMember, imageAdjustmentsMatrix, remapTextMetadataForEdit, splitGraphemes, validateDocument } from './index.js';
 
 describe('document core', () => {
   it('creates a valid document and layer', () => {
@@ -86,6 +86,31 @@ describe('document core', () => {
     expect(document.pages[0]!.layers[image.id]).toEqual(image);
   });
 
+  it('stores a bounded alpha outline on image layers', () => {
+    const assetId = randomUUID();
+    const asset = {
+      id: assetId,
+      sha256: 'e'.repeat(64),
+      mimeType: 'image/png' as const,
+      width: 120,
+      height: 80,
+      size: 512,
+      name: 'outline.png',
+    };
+    const image = createLayer('image', {
+      assetId,
+      outline: { enabled: true, color: '#ffffff', width: 16 },
+    });
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'asset.attach', asset },
+      { type: 'layer.create', layer: image },
+    ]);
+    expect(document.pages[0]!.layers[image.id]).toMatchObject({ outline: image.outline });
+    expect(() => applyCommandBatch(document, [{
+      type: 'layer.patch', layerId: image.id, patch: { outline: { enabled: true, color: '#fff', width: 80 } },
+    }])).toThrowError();
+  });
+
   it('duplicates, reorders, patches, and deletes layers', () => {
     const first = createLayer('rectangle', { x: 20, y: 30 });
     const second = createLayer('ellipse');
@@ -102,6 +127,242 @@ describe('document core', () => {
     expect(document.pages[0]!.layerOrder).toEqual([second.id, first.id]);
     expect(document.pages[0]!.layers[second.id]?.opacity).toBe(0.5);
     expect(document.pages[0]!.layers[copyId]).toBeUndefined();
+  });
+
+  it('groups, expands selection, and ungroups layers without changing their geometry', () => {
+    const first = createLayer('rectangle', { x: 10, y: 20 });
+    const second = createLayer('ellipse', { x: 80, y: 90 });
+    const outside = createLayer('text', { x: 200, y: 210 });
+    const groupId = randomUUID();
+    const document = applyCommandBatch(createDocument(), [first, second, outside].map((layer) => ({
+      type: 'layer.create' as const,
+      layer,
+    })));
+
+    const grouped = applyCommandBatch(document, [{
+      type: 'layer.group',
+      layerIds: [first.id, second.id],
+      groupId,
+    }]);
+    const page = grouped.pages[0]!;
+    expect(page.layers[first.id]?.groupId).toBe(groupId);
+    expect(page.layers[second.id]?.groupId).toBe(groupId);
+    expect(page.layers[outside.id]?.groupId).toBeUndefined();
+    expect(expandGroupedLayerIds(page, [second.id])).toEqual([first.id, second.id]);
+    expect(hasLockedGroupMember(page, [second.id])).toBe(false);
+    expect(page.layers[first.id]).toMatchObject({ x: 10, y: 20 });
+
+    const locked = applyCommandBatch(grouped, [{
+      type: 'layer.patch', layerId: first.id, patch: { locked: true },
+    }]);
+    expect(hasLockedGroupMember(locked.pages[0]!, [second.id])).toBe(true);
+    expect(hasLockedGroupMember(locked.pages[0]!, [outside.id])).toBe(false);
+
+    const ungrouped = applyCommandBatch(grouped, [{ type: 'layer.ungroup', groupIds: [groupId] }]);
+    expect(ungrouped.pages[0]!.layers[first.id]?.groupId).toBeUndefined();
+    expect(ungrouped.pages[0]!.layers[second.id]?.groupId).toBeUndefined();
+  });
+
+  it('patches grouped layers atomically and protects groupId from generic patches', () => {
+    const first = createLayer('rectangle', { x: 10 });
+    const second = createLayer('ellipse', { x: 20 });
+    const groupId = randomUUID();
+    const grouped = applyCommandBatch(createDocument(), [
+      { type: 'layer.create', layer: first },
+      { type: 'layer.create', layer: second },
+      { type: 'layer.group', layerIds: [first.id, second.id], groupId },
+    ]);
+    const moved = applyCommandBatch(grouped, [{
+      type: 'layer.patchMany',
+      patches: [
+        { layerId: first.id, patch: { x: 110, rotation: 12 } },
+        { layerId: second.id, patch: { x: 120, rotation: 12 } },
+      ],
+    }]);
+    expect(moved.pages[0]!.layers[first.id]).toMatchObject({ x: 110, rotation: 12 });
+    expect(moved.pages[0]!.layers[second.id]).toMatchObject({ x: 120, rotation: 12 });
+
+    const locked = applyCommandBatch(grouped, [{ type: 'layer.patch', layerId: second.id, patch: { locked: true } }]);
+    expect(() => applyCommandBatch(locked, [{
+      type: 'layer.patchMany',
+      patches: [
+        { layerId: first.id, patch: { x: 999 } },
+        { layerId: second.id, patch: { x: 999 } },
+      ],
+    }])).toThrowError(/Locked/);
+    expect(locked.pages[0]!.layers[first.id]?.x).toBe(10);
+    expect(() => applyCommandBatch(grouped, [{
+      type: 'layer.patch', layerId: first.id, patch: { groupId: randomUUID() },
+    }])).toThrowError(/groupId cannot be patched/);
+  });
+
+  it('clears grouping from duplicates and the final member left after deletion', () => {
+    const layers = [createLayer('rectangle'), createLayer('ellipse'), createLayer('text')];
+    const groupId = randomUUID();
+    const copyId = randomUUID();
+    const grouped = applyCommandBatch(createDocument(), [
+      ...layers.map((layer) => ({ type: 'layer.create' as const, layer })),
+      { type: 'layer.group', layerIds: layers.map((layer) => layer.id), groupId },
+      { type: 'layer.duplicate', layerIds: [layers[0]!.id], newIds: [copyId], offset: 10 },
+    ]);
+    expect(grouped.pages[0]!.layers[copyId]?.groupId).toBeUndefined();
+
+    const reduced = applyCommandBatch(grouped, [{
+      type: 'layer.delete',
+      layerIds: [layers[0]!.id, layers[1]!.id],
+    }]);
+    expect(reduced.pages[0]!.layers[layers[2]!.id]?.groupId).toBeUndefined();
+  });
+
+  it('duplicates clipping pairs as one ordered block without changing the original base', () => {
+    const base = createLayer('rectangle');
+    const clipped = createLayer('ellipse', { clipToBelow: true });
+    const baseCopyId = randomUUID();
+    const clippedCopyId = randomUUID();
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'layer.create', layer: base },
+      { type: 'layer.create', layer: clipped },
+      {
+        type: 'layer.duplicate',
+        layerIds: [base.id, clipped.id],
+        newIds: [baseCopyId, clippedCopyId],
+        offset: 20,
+      },
+    ]);
+    const page = document.pages[0]!;
+    expect(page.layerOrder).toEqual([base.id, clipped.id, baseCopyId, clippedCopyId]);
+    expect(clipBaseFor(page, clipped.id)?.id).toBe(base.id);
+    expect(clipBaseFor(page, clippedCopyId)?.id).toBe(baseCopyId);
+  });
+
+  it('supports blend modes and drop shadows on every layer type without breaking old data', () => {
+    const shadow = { enabled: true, color: '#102030', offsetX: 8, offsetY: -4, blur: 12, opacity: 0.45 };
+    const assetId = randomUUID();
+    const asset = {
+      id: assetId,
+      sha256: 'b'.repeat(64),
+      mimeType: 'image/png' as const,
+      width: 120,
+      height: 80,
+      size: 512,
+      name: 'effects.png',
+    };
+    const layers = [
+      createLayer('text', { blendMode: 'multiply', dropShadow: shadow }),
+      createLayer('rectangle', { blendMode: 'screen', dropShadow: shadow }),
+      createLayer('ellipse', { blendMode: 'overlay', dropShadow: shadow }),
+      createLayer('line', { blendMode: 'multiply', dropShadow: shadow }),
+      createLayer('shape', { shape: 'star', blendMode: 'screen', dropShadow: shadow }),
+      createLayer('image', { assetId, blendMode: 'overlay', dropShadow: shadow }),
+    ];
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'asset.attach', asset },
+      ...layers.map((layer) => ({ type: 'layer.create' as const, layer })),
+    ]);
+
+    layers.forEach((layer) => {
+      expect(document.pages[0]!.layers[layer.id]?.blendMode).toBe(layer.blendMode);
+      expect(document.pages[0]!.layers[layer.id]?.dropShadow).toEqual(shadow);
+    });
+
+    // エフェクト項目を持たない従来データも引き続きそのまま読める。
+    const oldStyleLayer = createLayer('rectangle');
+    const oldStyleDocument = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: oldStyleLayer }]);
+    const validated = validateDocument(structuredClone(oldStyleDocument));
+    expect(validated.pages[0]!.layers[oldStyleLayer.id]?.blendMode).toBeUndefined();
+    expect(validated.pages[0]!.layers[oldStyleLayer.id]?.dropShadow).toBeUndefined();
+
+    expect(() => applyCommandBatch(document, [{
+      type: 'layer.patch',
+      layerId: layers[0]!.id,
+      patch: { blendMode: 'difference' },
+    }])).toThrowError(/Invalid enum value/);
+  });
+
+  it('stores character-range color and weight overrides on text layers', () => {
+    const text = createLayer('text', {
+      text: 'この夏、できる',
+      charStyles: {
+        3: { fill: '#ef5b3f', fontWeight: 800 },
+        4: { fill: '#ef5b3f' },
+      },
+    });
+    const document = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: text }]);
+    expect(document.pages[0]!.layers[text.id]).toMatchObject({ charStyles: text.charStyles });
+    expect(() => applyCommandBatch(document, [{
+      type: 'layer.patch', layerId: text.id, patch: { charStyles: { 0: { fontWeight: 950 } } },
+    }])).toThrowError();
+  });
+
+  it('accepts an installed custom CSS font family', () => {
+    const text = createLayer('text', { fontFamily: 'Klee' });
+    const document = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: text }]);
+    expect(document.pages[0]!.layers[text.id]).toMatchObject({ fontFamily: 'Klee' });
+  });
+
+  it('moves character metadata when text is inserted from the inspector', () => {
+    const text = createLayer('text', {
+      text: 'ABCDE',
+      charSizes: { 2: 80, 4: 90 },
+      charStyles: { 2: { fill: '#ff0000' }, 4: { fontWeight: 800 } },
+      kerning: { 1: 3, 3: -2 },
+    });
+    const patch = remapTextMetadataForEdit(text, 'ABxxCDE');
+    expect(patch.charSizes).toEqual({ 4: 80, 6: 90 });
+    expect(patch.charStyles).toEqual({ 4: { fill: '#ff0000' }, 6: { fontWeight: 800 } });
+    // 変更境界に接するgapは破棄し、それより後ろだけ移動する。
+    expect(patch.kerning).toEqual({ 5: -2 });
+  });
+
+  it('uses grapheme indexes for flags, combining marks, and ZWJ emoji', () => {
+    const value = 'A🇯🇵é👨‍👩‍👧‍👦B';
+    expect(splitGraphemes(value)).toEqual(['A', '🇯🇵', 'é', '👨‍👩‍👧‍👦', 'B']);
+    expect(graphemeIndexFromCodeUnitOffset(value, value.indexOf('B'))).toBe(4);
+    const text = createLayer('text', { text: value, charStyles: { 4: { fill: '#ff0000' } } });
+    expect(remapTextMetadataForEdit(text, `X${value}`).charStyles).toEqual({ 5: { fill: '#ff0000' } });
+    expect(fontFamilyStack('Arial Narrow, serif')).toBe('"Arial Narrow", serif');
+  });
+
+  it('creates, patches, and validates editable freeform paths', () => {
+    const path = createLayer('path', {
+      x: 30,
+      y: 40,
+      width: 160,
+      height: 80,
+      path: [['M', 10, 20], ['Q', 90, 20, 170, 100]],
+      pathBounds: { x: 10, y: 20, width: 160, height: 80 },
+      stroke: '#123456',
+      strokeWidth: 12,
+    });
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'layer.create', layer: path },
+      { type: 'layer.patch', layerId: path.id, patch: { strokeLineCap: 'square', strokeWidth: 16 } },
+    ]);
+    expect(document.pages[0]!.layers[path.id]).toMatchObject({
+      type: 'path',
+      strokeLineCap: 'square',
+      strokeWidth: 16,
+      pathBounds: { x: 10, y: 20, width: 160, height: 80 },
+    });
+    expect(() => applyCommandBatch(document, [{
+      type: 'layer.patch', layerId: path.id, patch: { path: [['A', 1, 2]] },
+    }])).toThrowError();
+    expect(() => applyCommandBatch(document, [{
+      type: 'layer.patch', layerId: path.id, patch: { pathBounds: { x: 0, y: 0, width: 1, height: 1 } },
+    }])).toThrowError(/does not match path geometry/);
+  });
+
+  it('rejects a fake second dimension on a geometrically horizontal path', () => {
+    const path = createLayer('path', {
+      width: 100,
+      height: 0,
+      path: [['M', 0, 20], ['L', 100, 20]],
+      pathBounds: { x: 0, y: 20, width: 100, height: 0 },
+    });
+    const document = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: path }]);
+    expect(() => applyCommandBatch(document, [{
+      type: 'layer.patch', layerId: path.id, patch: { height: 50 },
+    }])).toThrowError(/no scalable source height/);
   });
 
   it('rejects an image whose asset is not attached', () => {
@@ -131,9 +392,19 @@ describe('document core', () => {
     const legacy = { ...current, schemaVersion: 1, canvas: page.canvas, layerOrder: page.layerOrder, layers: page.layers };
     delete (legacy as any).pages;
     const migrated = validateDocument(legacy);
-    expect(migrated.schemaVersion).toBe(2);
+    expect(migrated.schemaVersion).toBe(3);
     expect(migrated.pages[0]!.id).toBe(current.id);
     expect(migrated.pages[0]!.canvas).toEqual(page.canvas);
+  });
+
+  it('upgrades v2 documents without discarding their layers', () => {
+    const current = createDocument();
+    const rectangle = createLayer('rectangle');
+    const v3 = applyCommandBatch(current, [{ type: 'layer.create', layer: rectangle }]);
+    const v2 = { ...structuredClone(v3), schemaVersion: 2 };
+    const migrated = validateDocument(v2);
+    expect(migrated.schemaVersion).toBe(3);
+    expect(migrated.pages[0]!.layers[rectangle.id]).toMatchObject({ id: rectangle.id, type: 'rectangle' });
   });
 });
 

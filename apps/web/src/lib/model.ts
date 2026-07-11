@@ -1,4 +1,4 @@
-import type { AssetRef, Layer, LayerType, ShapeKind, TextLayer } from '@layer-studio/core';
+import { fontFamilyStack, type AssetRef, type Layer, type LayerType, type PathLayer, type ShapeKind, type TextLayer } from '@layer-studio/core';
 
 export { LAYER_LABELS } from '@layer-studio/core';
 import { LAYER_LABELS } from '@layer-studio/core';
@@ -23,26 +23,24 @@ export const SHAPE_LABELS: Record<ShapeKind, string> = {
   arrow: '矢印',
 };
 
-export const FONT_LABELS: Record<TextLayer['fontFamily'], string> = {
+export const FONT_LABELS: Record<string, string> = {
   'Noto Sans JP': 'ゴシック体',
   'Noto Serif JP': '明朝体',
+  'Hiragino Sans': 'ヒラギノ角ゴ',
+  'Hiragino Maru Gothic ProN': 'ヒラギノ丸ゴ',
+  Klee: '手書き風（Klee）',
+  'Arial Narrow': '欧文コンデンス',
+  Impact: '欧文ディスプレイ',
 };
 
-/**
- * 保存値(スキーマの fontFamily)を実際に描画へ渡す CSS font-family 値へマップする。
- * ローカル同梱の可変フォント(*.Variable) → 同名フォールバック → 総称体の順。
- */
-const CANVAS_FONT_STACKS: Record<TextLayer['fontFamily'], string> = {
-  'Noto Sans JP': '"Noto Sans JP Variable", "Noto Sans JP", sans-serif',
-  'Noto Serif JP': '"Noto Serif JP Variable", "Noto Serif JP", serif',
-};
+export const FONT_OPTIONS = Object.keys(FONT_LABELS);
 
 export function canvasFontFamily(fontFamily: TextLayer['fontFamily']): string {
-  return CANVAS_FONT_STACKS[fontFamily] ?? fontFamily;
+  return fontFamilyStack(fontFamily);
 }
 
 /** ツールごとの既定サイズ。ドラッグせずクリックだけした場合、この大きさをクリック位置中心に配置する。 */
-export function defaultLayerSize(type: Exclude<LayerType, 'image'>, shape?: ShapeKind): { width: number; height: number } {
+export function defaultLayerSize(type: Exclude<LayerType, 'image' | 'path'>, shape?: ShapeKind): { width: number; height: number } {
   switch (type) {
     case 'text': return { width: 360, height: 180 };
     case 'rectangle': return { width: 360, height: 180 };
@@ -57,6 +55,8 @@ type LayerSeed = Partial<Omit<Layer, 'id' | 'type'>> & {
   asset?: AssetRef;
   shape?: ShapeKind | undefined;
   flipY?: boolean | undefined;
+  path?: PathLayer['path'];
+  pathBounds?: PathLayer['pathBounds'];
 };
 
 export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
@@ -123,6 +123,23 @@ export function makeLayer(type: LayerType, seed: LayerSeed = {}): Layer {
         id,
         type,
       } as Layer;
+    case 'path':
+      return {
+        ...common,
+        width: seed.width ?? 100,
+        height: seed.height ?? 100,
+        path: seed.path ?? [['M', 0, 0], ['L', 100, 100]],
+        pathBounds: seed.pathBounds ?? { x: 0, y: 0, width: 100, height: 100 },
+        fill: null,
+        stroke: '#162034',
+        strokeWidth: 8,
+        strokeLineCap: 'round',
+        strokeLineJoin: 'round',
+        fillRule: 'nonzero',
+        ...seed,
+        id,
+        type,
+      } as Layer;
     case 'image': {
       if (!seed.asset) throw new Error('画像アセットがありません');
       return {
@@ -168,5 +185,6 @@ export function layerColor(layer: Layer) {
   if (layer.type === 'text') return layer.fill;
   if (layer.type === 'rectangle' || layer.type === 'ellipse' || layer.type === 'shape') return layer.fill;
   if (layer.type === 'line') return layer.stroke;
+  if (layer.type === 'path') return layer.stroke;
   return '#b7c5dc';
 }

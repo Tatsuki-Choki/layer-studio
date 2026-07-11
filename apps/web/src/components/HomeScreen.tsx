@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRightIcon, AutoThemeIcon, ImportIcon, MoonIcon, PlusIcon, SlidersIcon, SparkIcon, SunIcon, TrashIcon } from './icons';
+import { ArchiveIcon, ArrowRightIcon, AutoThemeIcon, ImportIcon, MoonIcon, PlusIcon, RestoreIcon, SlidersIcon, SparkIcon, SunIcon, TrashIcon } from './icons';
 import { studioApi } from '../lib/api';
 import { readableDate } from '../lib/model';
 import { useEditorStore, type ThemeMode } from '../store/editor-store';
@@ -14,6 +14,7 @@ const presets = [
 
 export function HomeScreen() {
   const recent = useEditorStore((state) => state.recent);
+  const archived = useEditorStore((state) => state.archived);
   const loading = useEditorStore((state) => state.loading);
   const bootstrap = useEditorStore((state) => state.bootstrap);
   const createDocument = useEditorStore((state) => state.createDocument);
@@ -24,7 +25,10 @@ export function HomeScreen() {
   const reduceTransparency = useEditorStore((state) => state.reduceTransparency);
   const toggleTransparency = useEditorStore((state) => state.toggleTransparency);
   const deleteDocument = useEditorStore((state) => state.deleteDocument);
+  const archiveDocument = useEditorStore((state) => state.archiveDocument);
+  const restoreDocument = useEditorStore((state) => state.restoreDocument);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
   const [customOpen, setCustomOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [width, setWidth] = useState(1200);
@@ -32,6 +36,7 @@ export function HomeScreen() {
   const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => { void bootstrap(); }, [bootstrap]);
+  const displayedDocuments = showArchived ? archived : recent;
 
   return (
     <main className="home-shell">
@@ -83,10 +88,19 @@ export function HomeScreen() {
       </section>
 
       <section className="recent-section">
-        <div className="section-heading"><div><p className="eyebrow">最近の項目</p><h2>最近のデザイン</h2></div><span>{recent.length} 項目</span></div>
-        {loading ? <div className="empty-state glass-panel">読み込んでいます…</div> : recent.length ? (
+        <div className="section-heading">
+          <div><p className="eyebrow">ライブラリ</p><h2>{showArchived ? 'アーカイブ' : '最近のデザイン'}</h2></div>
+          <div className="library-heading-actions">
+            <div className="home-list-tabs" role="group" aria-label="デザイン一覧">
+              <button className={!showArchived ? 'active' : ''} onClick={() => setShowArchived(false)}>デザイン</button>
+              <button className={showArchived ? 'active' : ''} onClick={() => setShowArchived(true)}>アーカイブ</button>
+            </div>
+            <span>{displayedDocuments.length} 項目</span>
+          </div>
+        </div>
+        {loading ? <div className="empty-state glass-panel">読み込んでいます…</div> : displayedDocuments.length ? (
           <div className="recent-grid">
-            {recent.map((document) => (
+            {displayedDocuments.map((document) => (
               <div className="recent-card" key={document.id}>
                 <button className="recent-open" onClick={() => void openDocument(document.id)}>
                   <span className="recent-preview" style={{ '--preview-background': document.canvas.background } as React.CSSProperties}>
@@ -98,11 +112,16 @@ export function HomeScreen() {
                   </span>
                   <span className="recent-meta"><strong>{document.name}</strong><small>{document.pageCount}ページ · {document.canvas.width} × {document.canvas.height} · {readableDate(document.updatedAt)}</small></span>
                 </button>
-                <button className="recent-delete" aria-label={`${document.name}を削除`} onClick={() => setDeleteTarget({ id: document.id, name: document.name })}><TrashIcon size={14} /></button>
+                <div className="recent-card-actions">
+                  {showArchived ? <>
+                    <button className="recent-card-action" aria-label={`${document.name}を復元`} title="復元" onClick={() => void restoreDocument(document.id)}><RestoreIcon size={14} /></button>
+                    <button className="recent-card-action danger" aria-label={`${document.name}を削除`} title="完全に削除" onClick={() => setDeleteTarget({ id: document.id, name: document.name })}><TrashIcon size={14} /></button>
+                  </> : <button className="recent-card-action" aria-label={`${document.name}をアーカイブ`} title="アーカイブ" onClick={() => void archiveDocument(document.id)}><ArchiveIcon size={14} /></button>}
+                </div>
               </div>
             ))}
           </div>
-        ) : <div className="empty-state glass-panel"><SparkIcon size={22} /><strong>最初のキャンバスを開きましょう</strong><span>上のプリセットから、数秒で始められます。</span></div>}
+        ) : <div className="empty-state glass-panel"><SparkIcon size={22} /><strong>{showArchived ? 'アーカイブは空です' : '最初のキャンバスを開きましょう'}</strong><span>{showArchived ? '不要なデザインをアーカイブすると、ここに表示されます。' : '上のプリセットから、数秒で始められます。'}</span></div>}
       </section>
 
       {deleteTarget && (
@@ -110,7 +129,7 @@ export function HomeScreen() {
           <div className="modal-card glass-panel confirm-card" role="alertdialog" aria-label="デザインの削除" onMouseDown={(event) => event.stopPropagation()}>
             <p className="eyebrow">デザインの削除</p>
             <h2>「{deleteTarget.name}」を削除しますか？</h2>
-            <p className="confirm-note">この操作は取り消せません。書き出したファイルには影響しません。</p>
+            <p className="confirm-note">この操作は取り消せません。必要なら削除せず復元してください。</p>
             <div className="modal-actions">
               <button type="button" className="glass-button" onClick={() => setDeleteTarget(null)}>キャンセル</button>
               <button type="button" className="danger-button" onClick={() => { void deleteDocument(deleteTarget.id); setDeleteTarget(null); }}>削除する</button>

@@ -81,4 +81,161 @@ describe('renderDocumentToSvg', () => {
     // 無補正の画像にはフィルタを付けない
     expect(svg).not.toContain(`ls-adj-${plain.id}`);
   });
+
+  it('renders a non-destructive cover crop from shared focal-point math', async () => {
+    const asset = {
+      id: '5e0f2b52-0f3a-4dfc-9d1c-3a4a4d3f2b10',
+      sha256: 'c'.repeat(64),
+      mimeType: 'image/png' as const,
+      width: 1600,
+      height: 900,
+      size: 2048,
+      name: 'wide.png',
+    };
+    const image = createLayer('image', {
+      assetId: asset.id,
+      x: 30,
+      y: 40,
+      width: 400,
+      height: 400,
+      crop: { focalX: 1, focalY: 0.5, zoom: 1 },
+    });
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'asset.attach', asset },
+      { type: 'layer.create', layer: image },
+    ]);
+
+    const svg = await renderDocumentToSvg(document, () => 'data:image/png;base64,crop');
+
+    expect(svg).toContain('<svg x="30" y="40" width="400" height="400" viewBox="700 0 900 900"');
+    expect(svg).toContain('<image x="0" y="0" width="1600" height="900" href="data:image/png;base64,crop" preserveAspectRatio="none"');
+  });
+
+  it('renders a sticker outline from transparent image alpha outside the image frame', async () => {
+    const asset = {
+      id: '5e0f2b52-0f3a-4dfc-9d1c-3a4a4d3f2b10',
+      sha256: 'd'.repeat(64),
+      mimeType: 'image/png' as const,
+      width: 400,
+      height: 400,
+      size: 1024,
+      name: 'cutout.png',
+    };
+    const image = createLayer('image', {
+      assetId: asset.id,
+      x: 50,
+      y: 60,
+      width: 240,
+      height: 240,
+      outline: { enabled: true, color: '#ffffff', width: 14 },
+    });
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'asset.attach', asset },
+      { type: 'layer.create', layer: image },
+    ]);
+    const svg = await renderDocumentToSvg(document, () => 'data:image/png;base64,outline');
+
+    expect(svg).toContain(`<filter id="ls-outline-${image.id}" filterUnits="userSpaceOnUse"`);
+    expect(svg).toContain('<feMorphology in="SourceAlpha" operator="dilate" radius="14"');
+    expect(svg).toContain('<feFlood flood-color="#ffffff"');
+    expect(svg).toContain(`filter="url(#ls-outline-${image.id})"`);
+  });
+
+  it('renders common drop shadows and blend modes for non-text layers', async () => {
+    const rectangle = createLayer('rectangle', {
+      x: 40,
+      y: 50,
+      width: 180,
+      height: 90,
+      rotation: 12,
+      blendMode: 'multiply',
+      dropShadow: { enabled: true, color: '#123456', offsetX: 9, offsetY: 11, blur: 14, opacity: 0.42 },
+    });
+    const document = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: rectangle }]);
+
+    const svg = await renderDocumentToSvg(document);
+
+    expect(svg).toContain(`<filter id="ls-shadow-${rectangle.id}" filterUnits="userSpaceOnUse"`);
+    expect(svg).toContain('<feGaussianBlur in="SourceAlpha" stdDeviation="7"');
+    expect(svg).toContain('<feOffset in="ls-shadow-blur" dx="9" dy="11"');
+    expect(svg).toContain('<feFlood flood-color="#123456" flood-opacity="0.42"');
+    expect(svg).toContain(`filter="url(#ls-shadow-${rectangle.id})"`);
+    expect(svg).toContain('style="mix-blend-mode:multiply"');
+  });
+
+  it('keeps the text-specific shadow and applies the common blend mode', async () => {
+    const text = createLayer('text', {
+      text: '共通エフェクト',
+      blendMode: 'overlay',
+      dropShadow: { enabled: true, color: '#000000', offsetX: 4, offsetY: 5, blur: 8, opacity: 0.5 },
+    });
+    const document = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: text }]);
+
+    const svg = await renderDocumentToSvg(document);
+
+    expect(svg).toContain(`id="ls-ds-${text.id}"`);
+    expect(svg).not.toContain(`id="ls-shadow-${text.id}"`);
+    expect(svg).toContain('style="mix-blend-mode:overlay"');
+  });
+
+  it('renders per-character fill and weight only on the main text fill', async () => {
+    const text = createLayer('text', {
+      text: 'この夏',
+      fill: '#001b52',
+      charStyles: { 2: { fill: '#ef5b3f', fontWeight: 800 } },
+      dropShadow: { enabled: true, color: '#000000', offsetX: 2, offsetY: 3, blur: 4, opacity: 0.4 },
+    });
+    const document = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: text }]);
+    const svg = await renderDocumentToSvg(document);
+
+    expect(svg).toContain('<tspan fill="#ef5b3f" font-weight="800">夏</tspan>');
+    expect(svg.match(/fill="#ef5b3f"/g)).toHaveLength(1);
+    expect(svg).toContain(`id="ls-ds-${text.id}"`);
+  });
+
+  it('matches Fabric Textbox baseline and multiline advance', async () => {
+    const text = createLayer('text', {
+      text: '一行目\n二行目',
+      x: 40,
+      y: 50,
+      fontSize: 100,
+      lineHeight: 1.2,
+    });
+    const document = applyCommandBatch(createDocument(), [{ type: 'layer.create', layer: text }]);
+    const svg = await renderDocumentToSvg(document);
+
+    expect(svg).toContain('y="137.914"');
+    expect(svg).toContain('<tspan x="40" dy="135.6">二行目</tspan>');
+  });
+
+  it('renders scalable freeform paths and uses their stroke as an alpha mask', async () => {
+    const base = createLayer('path', {
+      x: 20,
+      y: 30,
+      width: 200,
+      height: 100,
+      rotation: 8,
+      path: [['M', 10, 10], ['Q', 60, 50, 110, 90], ['C', 130, 90, 180, 10, 210, 10]],
+      pathBounds: { x: 10, y: 10, width: 200, height: 80 },
+      fill: '#f0c040',
+      fillRule: 'evenodd',
+      stroke: '#0b4a88',
+      strokeWidth: 14,
+      blendMode: 'multiply',
+    });
+    const clipped = createLayer('rectangle', { x: 0, y: 0, width: 300, height: 200, clipToBelow: true });
+    const document = applyCommandBatch(createDocument(), [
+      { type: 'layer.create', layer: base },
+      { type: 'layer.create', layer: clipped },
+    ]);
+    const svg = await renderDocumentToSvg(document);
+
+    expect(svg).toContain('d="M 10 10 Q 60 50 110 90 C 130 90 180 10 210 10"');
+    expect(svg).toContain('transform="translate(20 30) scale(1 1.25) translate(-10 -10)"');
+    expect(svg).toContain('vector-effect="non-scaling-stroke"');
+    expect(svg).toContain('fill-rule="evenodd"');
+    expect(svg).toContain('style="mix-blend-mode:multiply"');
+    expect(svg).toContain(`<mask id="ls-clip-${base.id}" mask-type="alpha"`);
+    expect(svg).toContain(`<g mask="url(#ls-clip-${base.id})">`);
+  });
 });

@@ -2,28 +2,38 @@ import { useEffect, useLayoutEffect, useRef } from 'react';
 import {
   ActiveSelection,
   Canvas,
+  Color,
   Ellipse,
   FabricImage,
   FabricObject,
   filters,
   Gradient,
+  Group,
   Line,
+  Path as FabricPath,
+  PencilBrush,
   Polygon,
   Rect,
+  Shadow,
   Textbox,
 } from 'fabric';
 import {
   clipBaseFor,
   gradientCoords,
   hasImageAdjustments,
+  hasLockedGroupMember,
+  imageCoverCrop,
   imageAdjustmentsMatrix,
+  remapTextMetadataForEdit,
   shapePoints,
+  splitGraphemes,
   TEXT_LIMITS,
   textStylePasses,
   verticalTextLayout,
   type DesignPage,
   type Layer,
-  type LayerType,
+  type ImageOutline,
+  type PathLayer,
   type ShapeKind,
   type ShapeLayer,
   type TextLayer,
@@ -32,8 +42,8 @@ import { studioApi } from '../lib/api';
 import { canvasFontFamily, clamp, defaultLayerSize } from '../lib/model';
 import { useEditorStore, type EditorTool } from '../store/editor-store';
 
-/** ドラッグで描画できるツール（画像除く全レイヤー種＝ addLayer が受け付ける集合と一致） */
-type DraftTool = Exclude<LayerType, 'image'>;
+/** バウンディングボックスをドラッグして作るツール。自由パスはPencilBrushの別経路。 */
+type DraftTool = 'text' | 'rectangle' | 'ellipse' | 'line' | 'shape';
 function isDraftTool(tool: EditorTool): tool is DraftTool {
   return tool === 'text' || tool === 'rectangle' || tool === 'ellipse' || tool === 'line' || tool === 'shape';
 }
@@ -103,7 +113,15 @@ function fabricShapePoints(layer: Pick<ShapeLayer, 'shape' | 'width' | 'height' 
   return shapePoints(layer.shape, layer.width, layer.height, { pointCount: layer.pointCount, innerRatio: layer.innerRatio });
 }
 
-type StudioObject = FabricObject & { layerId?: string };
+type StudioObject = FabricObject & {
+  layerId?: string;
+  /** エフェクト分離グループでも保存上のレイヤー寸法を維持する。 */
+  studioGeometryWidth?: number;
+  studioGeometryHeight?: number;
+  /** Pathのleft/topは線幅を含むため、保存上の幾何左上へ戻す補正。 */
+  studioPositionOffsetX?: number;
+  studioPositionOffsetY?: number;
+};
 
 /**
  * 画像要素は assetId 単位でキャッシュし、ドキュメント更新のたびの再フェッチ・再デコードを避ける。
@@ -149,6 +167,196 @@ async function adjustedImageSource(layer: Extract<Layer, { type: 'image' }>): Pr
   return filtered;
 }
 
+type FabricImageSource = HTMLImageElement | HTMLCanvasElement;
+
+const OUTLINE_MASK_MAX_SIDE = 2_048;
+
+/** SVG feMorphology と同じ矩形カーネルのalpha膨張を、行・列のsliding maximumでO(px)生成する。 */
+function dilateAlpha(source: Uint8ClampedArray, width: number, height: number, radiusX: number, radiusY: number) {
+  const horizontal = new Uint8ClampedArray(source.length);
+  const output = new Uint8ClampedArray(source.length);
+  const rowQueue = new Int32Array(width);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    let head = 0;
+    let tail = 0;
+    for (let cursor = 0; cursor < width + radiusX; cursor += 1) {
+      if (cursor < width) {
+        const value = source[row + cursor]!;
+        while (tail > head && source[row + rowQueue[tail - 1]!]! <= value) tail -= 1;
+        rowQueue[tail++] = cursor;
+      }
+      const minimum = cursor - radiusX * 2;
+      while (tail > head && rowQueue[head]! < minimum) head += 1;
+      const outputX = cursor - radiusX;
+      if (outputX >= 0 && outputX < width && tail > head) horizontal[row + outputX] = source[row + rowQueue[head]!]!;
+    }
+  }
+
+  const columnQueue = new Int32Array(height);
+  for (let x = 0; x < width; x += 1) {
+    let head = 0;
+    let tail = 0;
+    for (let cursor = 0; cursor < height + radiusY; cursor += 1) {
+      if (cursor < height) {
+        const value = horizontal[cursor * width + x]!;
+        while (tail > head && horizontal[columnQueue[tail - 1]! * width + x]! <= value) tail -= 1;
+        columnQueue[tail++] = cursor;
+      }
+      const minimum = cursor - radiusY * 2;
+      while (tail > head && columnQueue[head]! < minimum) head += 1;
+      const outputY = cursor - radiusY;
+      if (outputY >= 0 && outputY < height && tail > head) output[outputY * width + x] = horizontal[columnQueue[head]! * width + x]!;
+    }
+  }
+  return output;
+}
+
+/** 表示解像度へ縮小したalphaから縁取りリングを一度だけ生成し、以後の描画で再利用する。 */
+class OutlinedFabricImage extends FabricImage {
+  studioOutline: ImageOutline | undefined = undefined;
+  private studioOutlineMask?: { key: string; canvas: HTMLCanvasElement };
+
+  private outlineMask(outline: ImageOutline): HTMLCanvasElement | undefined {
+    const element = this.getElement() as HTMLImageElement | HTMLCanvasElement;
+    if (!element || this.width <= 0 || this.height <= 0) return undefined;
+    const objectScaleX = Math.max(0.0001, Math.abs(this.scaleX || 1));
+    const objectScaleY = Math.max(0.0001, Math.abs(this.scaleY || 1));
+    const renderedWidth = Math.max(1, this.width * objectScaleX);
+    const renderedHeight = Math.max(1, this.height * objectScaleY);
+    const resolutionScale = Math.min(1, OUTLINE_MASK_MAX_SIDE / renderedWidth, OUTLINE_MASK_MAX_SIDE / renderedHeight);
+    const width = Math.max(1, Math.ceil(renderedWidth * resolutionScale));
+    const height = Math.max(1, Math.ceil(renderedHeight * resolutionScale));
+    const radiusX = Math.max(1, Math.ceil(outline.width * width / renderedWidth));
+    const radiusY = Math.max(1, Math.ceil(outline.width * height / renderedHeight));
+    const key = `${outline.color}:${outline.width}:${this.cropX}:${this.cropY}:${this.width}:${this.height}:${width}:${height}`;
+    if (this.studioOutlineMask?.key === key) return this.studioOutlineMask.canvas;
+
+    const sourceMask = window.document.createElement('canvas');
+    sourceMask.width = width;
+    sourceMask.height = height;
+    const sourceContext = sourceMask.getContext('2d', { willReadFrequently: true });
+    if (!sourceContext) return undefined;
+    const sourceWidth = element instanceof HTMLImageElement ? element.naturalWidth : element.width;
+    const sourceHeight = element instanceof HTMLImageElement ? element.naturalHeight : element.height;
+    const cropX = Math.max(0, this.cropX);
+    const cropY = Math.max(0, this.cropY);
+    const drawWidth = Math.min(this.width, sourceWidth - cropX);
+    const drawHeight = Math.min(this.height, sourceHeight - cropY);
+    sourceContext.drawImage(element, cropX, cropY, drawWidth, drawHeight, 0, 0, width, height);
+    const sourcePixels = sourceContext.getImageData(0, 0, width, height).data;
+    const paddedWidth = width + radiusX * 2;
+    const paddedHeight = height + radiusY * 2;
+    const alpha = new Uint8ClampedArray(paddedWidth * paddedHeight);
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        alpha[(y + radiusY) * paddedWidth + x + radiusX] = sourcePixels[(y * width + x) * 4 + 3]!;
+      }
+    }
+    const expanded = dilateAlpha(alpha, paddedWidth, paddedHeight, radiusX, radiusY);
+    const ring = window.document.createElement('canvas');
+    ring.width = paddedWidth;
+    ring.height = paddedHeight;
+    const ringContext = ring.getContext('2d');
+    if (!ringContext) return undefined;
+    const ringPixels = ringContext.createImageData(paddedWidth, paddedHeight);
+    for (let index = 0; index < alpha.length; index += 1) {
+      ringPixels.data[index * 4] = 255;
+      ringPixels.data[index * 4 + 1] = 255;
+      ringPixels.data[index * 4 + 2] = 255;
+      ringPixels.data[index * 4 + 3] = Math.max(0, expanded[index]! - alpha[index]!);
+    }
+    ringContext.putImageData(ringPixels, 0, 0);
+    ringContext.globalCompositeOperation = 'source-in';
+    ringContext.fillStyle = outline.color;
+    ringContext.fillRect(0, 0, paddedWidth, paddedHeight);
+    this.studioOutlineMask = { key, canvas: ring };
+    return ring;
+  }
+
+  shouldCache() {
+    return Boolean(this.studioOutline?.enabled) || super.shouldCache();
+  }
+
+  _getCacheCanvasDimensions() {
+    const dimensions = super._getCacheCanvasDimensions();
+    const width = this.studioOutline?.enabled ? this.studioOutline.width : 0;
+    const ownScaleX = Math.max(0.0001, Math.abs(this.scaleX || 1));
+    const ownScaleY = Math.max(0.0001, Math.abs(this.scaleY || 1));
+    return {
+      ...dimensions,
+      width: dimensions.width + Math.ceil(width * dimensions.zoomX / ownScaleX * 2),
+      height: dimensions.height + Math.ceil(width * dimensions.zoomY / ownScaleY * 2),
+    };
+  }
+
+  _render(ctx: CanvasRenderingContext2D) {
+    const outline = this.studioOutline;
+    if (outline?.enabled && outline.width > 0) {
+      const mask = this.outlineMask(outline);
+      if (mask) {
+        const scaleX = Math.max(0.0001, Math.abs(this.scaleX || 1));
+        const scaleY = Math.max(0.0001, Math.abs(this.scaleY || 1));
+        const paddingX = outline.width / scaleX;
+        const paddingY = outline.width / scaleY;
+        ctx.drawImage(
+          mask,
+          -this.width / 2 - paddingX,
+          -this.height / 2 - paddingY,
+          this.width + paddingX * 2,
+          this.height + paddingY * 2,
+        );
+      }
+    }
+    super._render(ctx);
+  }
+}
+
+/** 画像フレームの表示計算。crop がある場合は元画像の一部を cover で切り抜く。 */
+function fabricImageForLayer(
+  layer: Extract<Layer, { type: 'image' }>,
+  source: FabricImageSource,
+  options: ConstructorParameters<typeof FabricImage>[1],
+): OutlinedFabricImage {
+  const sourceWidth = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
+  const sourceHeight = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
+  if (layer.crop) {
+    const crop = imageCoverCrop(sourceWidth, sourceHeight, layer.width, layer.height, layer.crop);
+    const image = new OutlinedFabricImage(source, {
+      ...options,
+      cropX: crop.x,
+      cropY: crop.y,
+      width: crop.width,
+      height: crop.height,
+      scaleX: layer.width / crop.width,
+      scaleY: layer.height / crop.height,
+    });
+    image.studioOutline = layer.outline;
+    return image;
+  }
+  if (layer.preserveAspectRatio) {
+    const scale = Math.min(layer.width / Math.max(1, sourceWidth), layer.height / Math.max(1, sourceHeight));
+    const renderedWidth = sourceWidth * scale;
+    const renderedHeight = sourceHeight * scale;
+    const image = new OutlinedFabricImage(source, {
+      ...options,
+      left: (options?.left ?? layer.x) + (layer.width - renderedWidth) / 2,
+      top: (options?.top ?? layer.y) + (layer.height - renderedHeight) / 2,
+      scaleX: scale,
+      scaleY: scale,
+    });
+    image.studioOutline = layer.outline;
+    return image;
+  }
+  const image = new OutlinedFabricImage(source, {
+    ...options,
+    scaleX: layer.width / Math.max(1, sourceWidth),
+    scaleY: layer.height / Math.max(1, sourceHeight),
+  });
+  image.studioOutline = layer.outline;
+  return image;
+}
+
 /**
  * fabric は charSpacing が 0 だと行をまとめて 1 回で描くため、
  * ペアカーニングがあるときは極小値を入れて 1 文字ずつの描画パスを強制する。
@@ -159,18 +367,25 @@ function studioCharSpacing(layer: TextLayer): number {
   return layer.kerning && Object.keys(layer.kerning).length ? 0.0001 : 0;
 }
 
-/** charSizes（通しindex→px）を fabric の per-char styles 形式（元の行/桁）へ変換する */
-function fabricStylesFromCharSizes(layer: TextLayer): Record<number, Record<number, { fontSize: number }>> | undefined {
-  const charSizes = layer.charSizes;
-  if (!charSizes || !Object.keys(charSizes).length) return undefined;
-  const styles: Record<number, Record<number, { fontSize: number }>> = {};
+type StudioFabricCharStyle = { fontSize?: number; fill?: string; fontWeight?: number };
+
+/** 通しindexの文字書式を fabric の per-char styles 形式（元の行/桁）へ変換する。 */
+function fabricStylesFromTextLayer(layer: TextLayer): Record<number, Record<number, StudioFabricCharStyle>> | undefined {
+  if (!Object.keys(layer.charSizes ?? {}).length && !Object.keys(layer.charStyles ?? {}).length) return undefined;
+  const styles: Record<number, Record<number, StudioFabricCharStyle>> = {};
   const lines = layer.text.split('\n');
   let base = 0;
   lines.forEach((line, lineIndex) => {
-    const count = Array.from(line).length;
+    const count = splitGraphemes(line).length;
     for (let charIndex = 0; charIndex < count; charIndex += 1) {
-      const size = charSizes[String(base + charIndex)];
-      if (size !== undefined) (styles[lineIndex] ??= {})[charIndex] = { fontSize: size };
+      const key = String(base + charIndex);
+      const size = layer.charSizes?.[key];
+      const charStyle = layer.charStyles?.[key];
+      const style: StudioFabricCharStyle = {};
+      if (size !== undefined) style.fontSize = size;
+      if (charStyle?.fill !== undefined) style.fill = charStyle.fill;
+      if (charStyle?.fontWeight !== undefined) style.fontWeight = charStyle.fontWeight;
+      if (Object.keys(style).length) (styles[lineIndex] ??= {})[charIndex] = style;
     }
     base += count + 1;
   });
@@ -220,6 +435,21 @@ class StyledTextbox extends Textbox {
   studioKernDirty = false;
   studioSizesDirty = false;
 
+  /** 影・光彩では文字ごとの色を一時的に単色へ置換し、正しいシルエットを描く。 */
+  private studioRenderWithUniformFill(color: string, render: () => void) {
+    const previousFill = this.fill;
+    const previousStyles = this.styles;
+    const styles = previousStyles as Record<number, Record<number, StudioFabricCharStyle>>;
+    this.fill = color;
+    this.styles = Object.fromEntries(Object.entries(styles ?? {}).map(([line, chars]) => [
+      line,
+      Object.fromEntries(Object.entries(chars).map(([index, style]) => [index, { ...style, fill: color }])),
+    ]));
+    render();
+    this.fill = previousFill;
+    this.styles = previousStyles;
+  }
+
   /**
    * lineIndex/charIndex を「改行込みの通し grapheme index」へ変換する。
    * skipLeft=true は _wrapLine からの計測で、lineIndex が折返し前の行を指す。
@@ -268,10 +498,7 @@ class StyledTextbox extends Textbox {
     paintTextPasses(this, layer, ctx, {
       renderFill: (context, overrideColor) => {
         if (!overrideColor) { painter._renderTextFill(context); return; }
-        const previousFill = this.fill;
-        this.fill = overrideColor;
-        painter._renderTextFill(context);
-        this.fill = previousFill;
+        this.studioRenderWithUniformFill(overrideColor, () => painter._renderTextFill(context));
       },
       renderStroke: (context, color, width) => {
         const previous = { stroke: this.stroke, strokeWidth: this.strokeWidth, strokeLineJoin: this.strokeLineJoin };
@@ -308,25 +535,80 @@ class VerticalText extends FabricObject {
       mainFill = gradient;
     }
 
-    const setFont = (size: number) => { ctx.font = `${layer.fontWeight} ${size}px ${canvasFontFamily(layer.fontFamily)}`; };
-    const fillAll = (style: string | CanvasGradient) => {
-      ctx.fillStyle = style;
-      chars.forEach(({ char, x, y, size }) => { setFont(size); ctx.fillText(char, x, y); });
+    const setFont = (size: number, globalIndex: number) => {
+      const weight = layer.charStyles?.[String(globalIndex)]?.fontWeight ?? layer.fontWeight;
+      ctx.font = `${weight} ${size}px ${canvasFontFamily(layer.fontFamily)}`;
+    };
+    const fillAll = (style: string | CanvasGradient, useCharFills: boolean) => {
+      chars.forEach(({ char, x, y, size, globalIndex }) => {
+        const charFill = useCharFills ? layer.charStyles?.[String(globalIndex)]?.fill : undefined;
+        ctx.fillStyle = charFill ?? style;
+        setFont(size, globalIndex);
+        ctx.fillText(char, x, y);
+      });
     };
     const strokeAll = (color: string, width: number) => {
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
-      chars.forEach(({ char, x, y, size }) => { setFont(size); ctx.strokeText(char, x, y); });
+      chars.forEach(({ char, x, y, size, globalIndex }) => { setFont(size, globalIndex); ctx.strokeText(char, x, y); });
     };
 
     paintTextPasses(this, layer, ctx, {
-      renderFill: (_context, overrideColor) => fillAll(overrideColor ?? mainFill),
+      renderFill: (_context, overrideColor) => fillAll(overrideColor ?? mainFill, !overrideColor),
       renderStroke: (_context, color, width) => strokeAll(color, width),
     });
 
     ctx.restore();
+  }
+}
+
+/** Fabric の共通合成設定。テキスト影は多重境界線も含める既存の専用描画を使う。 */
+function fabricLayerEffects(layer: Layer): { globalCompositeOperation: GlobalCompositeOperation; shadow?: Shadow } {
+  const globalCompositeOperation: GlobalCompositeOperation = layer.blendMode && layer.blendMode !== 'normal'
+    ? layer.blendMode
+    : 'source-over';
+  const shadow = layer.type === 'text' ? undefined : layer.dropShadow;
+  if (!shadow?.enabled) return { globalCompositeOperation };
+
+  const color = new Color(shadow.color);
+  color.setAlpha(color.getAlpha() * shadow.opacity);
+  return {
+    globalCompositeOperation,
+    shadow: new Shadow({
+      color: color.toRgba(),
+      blur: shadow.blur,
+      offsetX: shadow.offsetX,
+      offsetY: shadow.offsetY,
+      // シャドウ対象は分離キャッシュ後の最終アルファ。塗り・線へ個別適用しない。
+      affectStroke: false,
+      nonScaling: true,
+    }),
+  };
+}
+
+/**
+ * シャドウと描画モードを一度の合成として扱うためのキャッシュグループ。
+ * Fabric は影付きの子を持つ Group のキャッシュを通常は無効化するため、ここだけ明示的に有効化する。
+ */
+class IsolatedLayerEffectsGroup extends Group {
+  studioEffectPadding = 0;
+
+  shouldCache() {
+    this.ownCaching = true;
+    return true;
+  }
+
+  _getCacheCanvasDimensions() {
+    const dimensions = super._getCacheCanvasDimensions();
+    const horizontalPadding = Math.ceil(this.studioEffectPadding * dimensions.zoomX * 2);
+    const verticalPadding = Math.ceil(this.studioEffectPadding * dimensions.zoomY * 2);
+    return {
+      ...dimensions,
+      width: dimensions.width + horizontalPadding,
+      height: dimensions.height + verticalPadding,
+    };
   }
 }
 
@@ -336,6 +618,7 @@ function baseOptions(layer: Layer) {
     top: layer.y,
     angle: layer.rotation,
     opacity: layer.opacity,
+    ...fabricLayerEffects(layer),
     visible: layer.visible,
     selectable: !layer.locked,
     evented: !layer.locked,
@@ -387,7 +670,7 @@ async function objectFromLayer(layer: Layer): Promise<StudioObject> {
       }) as StyledTextbox & StudioObject;
       textbox.editable = !layer.locked;
       textbox.studioLayer = layer;
-      const charStyles = fabricStylesFromCharSizes(layer);
+      const charStyles = fabricStylesFromTextLayer(layer);
       if (charStyles) {
         (textbox as unknown as { styles: unknown }).styles = charStyles;
         textbox.initDimensions();
@@ -408,37 +691,181 @@ async function objectFromLayer(layer: Layer): Promise<StudioObject> {
     }
   } else if (layer.type === 'rectangle') {
     object = new Rect({
-      ...baseOptions(layer), width: layer.width, height: layer.height,
+      ...baseOptions(layer),
+      left: layer.x - layer.strokeWidth / 2,
+      top: layer.y - layer.strokeWidth / 2,
+      width: layer.width, height: layer.height,
       fill: layer.fill, stroke: layer.stroke, strokeWidth: layer.strokeWidth,
       rx: layer.cornerRadius, ry: layer.cornerRadius,
     }) as StudioObject;
+    object.studioPositionOffsetX = layer.strokeWidth / 2;
+    object.studioPositionOffsetY = layer.strokeWidth / 2;
   } else if (layer.type === 'ellipse') {
     object = new Ellipse({
-      ...baseOptions(layer), rx: layer.width / 2, ry: layer.height / 2,
+      ...baseOptions(layer),
+      left: layer.x - layer.strokeWidth / 2,
+      top: layer.y - layer.strokeWidth / 2,
+      rx: layer.width / 2, ry: layer.height / 2,
       fill: layer.fill, stroke: layer.stroke, strokeWidth: layer.strokeWidth,
     }) as StudioObject;
+    object.studioPositionOffsetX = layer.strokeWidth / 2;
+    object.studioPositionOffsetY = layer.strokeWidth / 2;
   } else if (layer.type === 'line') {
     const y1 = layer.flipY ? layer.height : 0;
     const y2 = layer.flipY ? 0 : layer.height;
     object = new Line([0, y1, layer.width, y2], {
-      ...baseOptions(layer), stroke: layer.stroke, strokeWidth: layer.strokeWidth,
+      ...baseOptions(layer),
+      left: layer.x - layer.strokeWidth / 2,
+      top: layer.y - layer.strokeWidth / 2,
+      stroke: layer.stroke, strokeWidth: layer.strokeWidth,
       strokeLineCap: 'round',
     }) as StudioObject;
+    object.studioPositionOffsetX = layer.strokeWidth / 2;
+    object.studioPositionOffsetY = layer.strokeWidth / 2;
+  } else if (layer.type === 'path') {
+    const scaleX = layer.pathBounds.width > 0 ? layer.width / layer.pathBounds.width : 1;
+    const scaleY = layer.pathBounds.height > 0 ? layer.height / layer.pathBounds.height : 1;
+    object = new FabricPath(layer.path, {
+      ...baseOptions(layer),
+      lockScalingX: layer.locked || layer.pathBounds.width === 0,
+      lockScalingY: layer.locked || layer.pathBounds.height === 0,
+      left: layer.x - layer.strokeWidth / 2,
+      top: layer.y - layer.strokeWidth / 2,
+      scaleX,
+      scaleY,
+      fill: layer.fill,
+      fillRule: layer.fillRule,
+      stroke: layer.stroke,
+      strokeWidth: layer.strokeWidth,
+      strokeLineCap: layer.strokeLineCap,
+      strokeLineJoin: layer.strokeLineJoin,
+      strokeUniform: true,
+    }) as StudioObject;
+    object.studioPositionOffsetX = layer.strokeWidth / 2;
+    object.studioPositionOffsetY = layer.strokeWidth / 2;
   } else if (layer.type === 'shape') {
     object = new Polygon(fabricShapePoints(layer), {
       ...baseOptions(layer),
+      left: layer.x - layer.strokeWidth / 2,
+      top: layer.y - layer.strokeWidth / 2,
       fill: layer.fill, stroke: layer.stroke, strokeWidth: layer.strokeWidth,
       strokeLineJoin: 'round',
     }) as StudioObject;
+    object.studioPositionOffsetX = layer.strokeWidth / 2;
+    object.studioPositionOffsetY = layer.strokeWidth / 2;
   } else {
     const source = await adjustedImageSource(layer);
-    const width = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
-    const height = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
-    object = new FabricImage(source, {
+    if (!layer.crop && layer.preserveAspectRatio) {
+      const image = fabricImageForLayer(layer, source, { left: layer.x, top: layer.y });
+      image.set({ selectable: false, evented: false });
+      // 透明フレームで保存上のW/Hを選択境界として維持し、画像本体はmeetで中央配置する。
+      const frame = new Rect({
+        left: layer.x,
+        top: layer.y,
+        width: layer.width,
+        height: layer.height,
+        fill: 'rgba(0,0,0,0)',
+        strokeWidth: 0,
+        selectable: false,
+        evented: false,
+      });
+      object = new Group([frame, image], {
+        ...baseOptions(layer),
+        left: layer.x,
+        top: layer.y,
+        subTargetCheck: false,
+        interactive: false,
+      }) as StudioObject;
+      object.studioGeometryWidth = layer.width;
+      object.studioGeometryHeight = layer.height;
+    } else {
+      object = fabricImageForLayer(layer, source, baseOptions(layer)) as StudioObject;
+    }
+  }
+  // 影は塗り・線をまとめた最終アルファへ一度だけ適用する。テキストの複数描画パスも、
+  // 非通常モード時はキャッシュへ先に合成してから背景と一度だけブレンドする。
+  const isolateCommonShadow = layer.type !== 'text' && Boolean(layer.dropShadow?.enabled);
+  const isolateTextPasses = layer.type === 'text'
+    && Boolean(layer.blendMode && layer.blendMode !== 'normal')
+    && Boolean(layer.strokes?.length || layer.outerGlow?.enabled || layer.dropShadow?.enabled);
+  if (isolateCommonShadow || isolateTextPasses) {
+    const shadow = layer.dropShadow;
+    const positionOffsetX = object.studioPositionOffsetX ?? 0;
+    const positionOffsetY = object.studioPositionOffsetY ?? 0;
+    object.set({
+      left: 0,
+      top: 0,
+      angle: 0,
+      opacity: 1,
+      visible: true,
+      selectable: false,
+      evented: false,
+      globalCompositeOperation: 'source-over',
+      shadow: null,
+    });
+    const isolated = new IsolatedLayerEffectsGroup([object], {
       ...baseOptions(layer),
-      scaleX: layer.width / Math.max(1, width),
-      scaleY: layer.height / Math.max(1, height),
-    }) as StudioObject;
+      left: layer.x - positionOffsetX,
+      top: layer.y - positionOffsetY,
+      objectCaching: true,
+      subTargetCheck: false,
+      interactive: false,
+    }) as IsolatedLayerEffectsGroup & StudioObject;
+    const textPadding = layer.type === 'text'
+      ? Math.max(
+        ...(layer.strokes ?? []).map((stroke) => stroke.width * 2),
+        layer.outerGlow?.enabled ? layer.outerGlow.blur * 3 : 0,
+        layer.dropShadow?.enabled
+          ? layer.dropShadow.blur * 3 + Math.abs(layer.dropShadow.offsetX) + Math.abs(layer.dropShadow.offsetY)
+          : 0,
+      )
+      : 0;
+    isolated.studioEffectPadding = Math.max(
+      textPadding,
+      shadow?.enabled ? shadow.blur * 3 + Math.abs(shadow.offsetX) + Math.abs(shadow.offsetY) : 0,
+    ) + 2;
+    isolated.studioGeometryWidth = layer.width;
+    isolated.studioGeometryHeight = layer.height;
+    isolated.studioPositionOffsetX = positionOffsetX;
+    isolated.studioPositionOffsetY = positionOffsetY;
+    const needsBlendIsolation = isolateCommonShadow
+      && Boolean(layer.blendMode && layer.blendMode !== 'normal');
+    if (needsBlendIsolation) {
+      // inner: 影＋本体をsource-overで完成させる。outer: 完成キャッシュを背景へ一度だけブレンドする。
+      // SVGではfeOffsetが回転後の座標系なので、outer回転で相殺されるよう影ベクトルを逆回転する。
+      if (isolated.shadow && shadow?.enabled && layer.rotation !== 0) {
+        const radians = layer.rotation * Math.PI / 180;
+        isolated.shadow.offsetX = shadow.offsetX * Math.cos(radians) + shadow.offsetY * Math.sin(radians);
+        isolated.shadow.offsetY = -shadow.offsetX * Math.sin(radians) + shadow.offsetY * Math.cos(radians);
+      }
+      isolated.set({
+        left: 0,
+        top: 0,
+        angle: 0,
+        opacity: 1,
+        visible: true,
+        selectable: false,
+        evented: false,
+        globalCompositeOperation: 'source-over',
+      });
+      const blended = new IsolatedLayerEffectsGroup([isolated], {
+        ...baseOptions(layer),
+        left: layer.x - positionOffsetX,
+        top: layer.y - positionOffsetY,
+        shadow: null,
+        objectCaching: true,
+        subTargetCheck: false,
+        interactive: false,
+      }) as IsolatedLayerEffectsGroup & StudioObject;
+      blended.studioEffectPadding = isolated.studioEffectPadding;
+      blended.studioGeometryWidth = layer.width;
+      blended.studioGeometryHeight = layer.height;
+      blended.studioPositionOffsetX = positionOffsetX;
+      blended.studioPositionOffsetY = positionOffsetY;
+      object = blended;
+    } else {
+      object = isolated;
+    }
   }
   object.layerId = layer.id;
   return object;
@@ -454,11 +881,9 @@ async function clipObjectFor(base: Layer): Promise<FabricObject> {
   if (base.type === 'image') {
     try {
       const element = await loadAssetImage(base.assetId);
-      return new FabricImage(element, {
-        ...common,
-        scaleX: base.width / Math.max(1, element.naturalWidth),
-        scaleY: base.height / Math.max(1, element.naturalHeight),
-      });
+      const image = fabricImageForLayer(base, element, common);
+      image.studioOutline = undefined;
+      return image;
     } catch {
       return new Rect({ ...common, width: base.width, height: base.height });
     }
@@ -471,6 +896,23 @@ async function clipObjectFor(base: Layer): Promise<FabricObject> {
   }
   if (base.type === 'shape') {
     return new Polygon(fabricShapePoints(base), common);
+  }
+  if (base.type === 'path') {
+    const path = new FabricPath(base.path, {
+      ...common,
+      left: base.x - base.strokeWidth / 2,
+      top: base.y - base.strokeWidth / 2,
+      scaleX: base.pathBounds.width > 0 ? base.width / base.pathBounds.width : 1,
+      scaleY: base.pathBounds.height > 0 ? base.height / base.pathBounds.height : 1,
+      fill: base.fill ? '#000' : null,
+      fillRule: base.fillRule,
+      stroke: '#000',
+      strokeWidth: base.strokeWidth,
+      strokeLineCap: base.strokeLineCap,
+      strokeLineJoin: base.strokeLineJoin,
+      strokeUniform: true,
+    });
+    return path;
   }
   if (base.type === 'text') {
     if (base.writingMode === 'vertical') {
@@ -492,6 +934,8 @@ async function clipObjectFor(base: Layer): Promise<FabricObject> {
       objectCaching: false,
     });
     textbox.studioLayer = { ...base, strokes: undefined, outerGlow: undefined, dropShadow: undefined, gradient: undefined };
+    const styles = fabricStylesFromTextLayer(textbox.studioLayer);
+    if (styles) textbox.styles = styles;
     return textbox;
   }
   return new Rect({ ...common, width: base.width, height: base.height });
@@ -516,26 +960,94 @@ function layerIdsFromSelection(target?: FabricObject | null): string[] {
   return id ? [id] : [];
 }
 
+type TransformSnapshot = Pick<FabricObject,
+  'left' | 'top' | 'scaleX' | 'scaleY' | 'skewX' | 'skewY' | 'angle' | 'flipX' | 'flipY'>;
+
+function transformSnapshot(object: FabricObject): TransformSnapshot {
+  return {
+    left: object.left,
+    top: object.top,
+    scaleX: object.scaleX,
+    scaleY: object.scaleY,
+    skewX: object.skewX,
+    skewY: object.skewY,
+    angle: object.angle,
+    flipX: object.flipX,
+    flipY: object.flipY,
+  };
+}
+
+/** groupIdを含む複数選択は、回転済みレイヤーへskewを発生させないよう均等拡縮だけ許可する。 */
+function configureSelectionScaling(canvas: Canvas, page: DesignPage, layerIds: readonly string[]): void {
+  const grouped = layerIds.length > 1 && layerIds.some((id) => Boolean(page.layers[id]?.groupId));
+  const blocked = hasLockedGroupMember(page, layerIds)
+    || layerIds.some((id) => Boolean(page.layers[id]?.locked));
+  canvas.uniformScaling = grouped;
+  canvas.uniScaleKey = grouped ? null : 'shiftKey';
+  const active = canvas.getActiveObject();
+  if (active) {
+    active.set({
+      lockMovementX: blocked,
+      lockMovementY: blocked,
+      lockRotation: blocked,
+      lockScalingX: blocked,
+      lockScalingY: blocked,
+    });
+  }
+}
+
+/** Fabricが文字挿入・削除に合わせて移動した行/桁スタイルを、保存用の通しindexへ戻す。 */
+function textMetadataFromFabric(object: StudioObject, text: string, layer: TextLayer, scaleY: number) {
+  const fabricStyles = (object as unknown as {
+    styles?: Record<number, Record<number, StudioFabricCharStyle>>;
+  }).styles ?? {};
+  const charSizes: Record<string, number> = {};
+  const charStyles: NonNullable<TextLayer['charStyles']> = {};
+  let globalBase = 0;
+  text.split('\n').forEach((line, lineIndex) => {
+    const count = splitGraphemes(line).length;
+    for (let charIndex = 0; charIndex < count; charIndex += 1) {
+      const style = fabricStyles[lineIndex]?.[charIndex];
+      if (!style) continue;
+      const key = String(globalBase + charIndex);
+      if (typeof style.fontSize === 'number') {
+        const size = clamp(style.fontSize * scaleY, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max);
+        const scaledBase = clamp(layer.fontSize * scaleY, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max);
+        if (size !== scaledBase) charSizes[key] = size;
+      }
+      const entry: NonNullable<TextLayer['charStyles']>[string] = {};
+      if (typeof style.fill === 'string' && style.fill !== layer.fill) entry.fill = style.fill;
+      const weight = typeof style.fontWeight === 'number' ? style.fontWeight : Number(style.fontWeight);
+      if (Number.isInteger(weight) && weight >= 100 && weight <= 900 && weight !== layer.fontWeight) {
+        entry.fontWeight = weight;
+      }
+      if (Object.keys(entry).length) charStyles[key] = entry;
+    }
+    globalBase += count + 1;
+  });
+  return { charSizes, charStyles };
+}
+
 function patchFromObject(object: StudioObject, layer: Layer): Record<string, unknown> {
   const scaleX = Math.abs(object.scaleX ?? 1);
   const scaleY = Math.abs(object.scaleY ?? 1);
+  const geometryWidth = object.studioGeometryWidth ?? object.width;
+  const geometryHeight = object.studioGeometryHeight ?? object.height;
   const patch: Record<string, unknown> = {
-    x: object.left ?? layer.x,
-    y: object.top ?? layer.y,
-    width: Math.max(1, object.width * scaleX),
-    height: Math.max(1, object.height * scaleY),
+    x: (object.left ?? layer.x) + (object.studioPositionOffsetX ?? 0),
+    y: (object.top ?? layer.y) + (object.studioPositionOffsetY ?? 0),
+    width: Math.max(layer.type === 'line' || layer.type === 'path' ? 0 : 1, geometryWidth * scaleX),
+    height: Math.max(layer.type === 'line' || layer.type === 'path' ? 0 : 1, geometryHeight * scaleY),
     rotation: object.angle ?? 0,
   };
   if (layer.type === 'text') {
-    patch.text = (object as unknown as { text?: string }).text ?? layer.text;
+    const text = (object as unknown as { text?: string }).text ?? layer.text;
+    patch.text = text;
     patch.fontSize = clamp(layer.fontSize * scaleY, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max);
-    patch.width = Math.max(1, object.width * scaleX);
-    if (scaleY !== 1 && layer.charSizes) {
-      patch.charSizes = Object.fromEntries(Object.entries(layer.charSizes)
-        .map(([key, value]) => [key, clamp(value * scaleY, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max)]));
-    }
-    if (scaleY !== 1 && layer.kerning) {
-      patch.kerning = Object.fromEntries(Object.entries(layer.kerning)
+    patch.width = Math.max(1, geometryWidth * scaleX);
+    const editedKerning = text !== layer.text ? remapTextMetadataForEdit(layer, text).kerning : layer.kerning;
+    if (text !== layer.text || (scaleY !== 1 && editedKerning)) {
+      patch.kerning = Object.fromEntries(Object.entries(editedKerning ?? {})
         .map(([key, value]) => [key, clamp(value * scaleY, TEXT_LIMITS.kerning.min, TEXT_LIMITS.kerning.max)]));
     }
     const styled = object as unknown as { studioKernDirty?: boolean; studioSizesDirty?: boolean; studioLayer?: TextLayer };
@@ -543,9 +1055,19 @@ function patchFromObject(object: StudioObject, layer: Layer): Record<string, unk
       patch.kerning = styled.studioLayer?.kerning ?? {};
       styled.studioKernDirty = false;
     }
-    if (styled.studioSizesDirty) {
-      patch.charSizes = styled.studioLayer?.charSizes ?? {};
+    if (layer.writingMode !== 'vertical' && object instanceof StyledTextbox) {
+      const metadata = textMetadataFromFabric(object, text, layer, scaleY);
+      if (layer.charSizes || Object.keys(metadata.charSizes).length || styled.studioSizesDirty) {
+        patch.charSizes = metadata.charSizes;
+      }
+      if (layer.charStyles || Object.keys(metadata.charStyles).length) patch.charStyles = metadata.charStyles;
       styled.studioSizesDirty = false;
+    } else {
+      if (scaleY !== 1 && layer.charSizes) {
+        patch.charSizes = Object.fromEntries(Object.entries(layer.charSizes)
+          .map(([key, value]) => [key, clamp(value * scaleY, TEXT_LIMITS.fontSize.min, TEXT_LIMITS.fontSize.max)]));
+      }
+      if (layer.charStyles) patch.charStyles = layer.charStyles;
     }
   }
   return patch;
@@ -560,23 +1082,31 @@ export function CanvasStage({ document }: { document: DesignPage }) {
   const pinchAnchor = useRef<{ docX: number; docY: number; clientX: number; clientY: number } | null>(null);
   const selectedIds = useEditorStore((state) => state.selectedIds);
   const setSelectedIds = useEditorStore((state) => state.setSelectedIds);
+  const setTextSelection = useEditorStore((state) => state.setTextSelection);
   const applyCommands = useEditorStore((state) => state.applyCommands);
   const addLayer = useEditorStore((state) => state.addLayer);
+  const addPathLayer = useEditorStore((state) => state.addPathLayer);
   const tool = useEditorStore((state) => state.tool);
   const setTool = useEditorStore((state) => state.setTool);
   const shapeKind = useEditorStore((state) => state.shapeKind);
   const zoom = useEditorStore((state) => state.zoom);
   const setZoom = useEditorStore((state) => state.setZoom);
+  const brushColor = useEditorStore((state) => state.brushColor);
+  const brushWidth = useEditorStore((state) => state.brushWidth);
   const documentRef = useRef(document);
   const toolRef = useRef(tool);
   const zoomRef = useRef(zoom);
   const shapeKindRef = useRef(shapeKind);
+  const brushColorRef = useRef(brushColor);
+  const brushWidthRef = useRef(brushWidth);
   const pendingTextEditRef = useRef(false);
   const draftRef = useRef<{ tool: DraftTool; shapeKind: ShapeKind; startX: number; startY: number; startClientX: number; startClientY: number; geometry: DraftGeometry; ghost: FabricObject } | null>(null);
   documentRef.current = document;
   toolRef.current = tool;
   zoomRef.current = zoom;
   shapeKindRef.current = shapeKind;
+  brushColorRef.current = brushColor;
+  brushWidthRef.current = brushWidth;
 
   useEffect(() => {
     if (!canvasElement.current) return;
@@ -595,43 +1125,116 @@ export function CanvasStage({ document }: { document: DesignPage }) {
     canvas.upperCanvasEl.setAttribute('aria-label', `${documentRef.current.name}の編集キャンバス`);
     canvas.upperCanvasEl.setAttribute('tabindex', '0');
     fabricCanvas.current = canvas;
+    const pencilBrush = new PencilBrush(canvas);
+    pencilBrush.color = brushColorRef.current;
+    pencilBrush.width = brushWidthRef.current;
+    pencilBrush.decimate = 1;
+    pencilBrush.strokeLineCap = 'round';
+    pencilBrush.strokeLineJoin = 'round';
+    canvas.freeDrawingBrush = pencilBrush;
+
+    canvas.on('path:created', (event) => {
+      const path = event.path as FabricPath;
+      canvas.remove(path);
+      if (toolRef.current !== 'brush') return;
+      if (path.path.length > 5_000) {
+        useEditorStore.getState().notify('線が複雑すぎます。短いストロークに分けてください');
+        return;
+      }
+      const round = (value: number) => Math.round(value * 1_000) / 1_000;
+      const commands = path.path.map((command) => command.map((value, index) => (
+        index === 0 ? value : round(value as number)
+      ))) as PathLayer['path'];
+      const strokeWidth = path.strokeWidth || brushWidthRef.current;
+      const pathBounds = {
+        x: round(path.pathOffset.x - path.width / 2),
+        y: round(path.pathOffset.y - path.height / 2),
+        width: round(path.width),
+        height: round(path.height),
+      };
+      void addPathLayer({
+        x: round((path.left ?? pathBounds.x) + strokeWidth / 2),
+        y: round((path.top ?? pathBounds.y) + strokeWidth / 2),
+        width: pathBounds.width,
+        height: pathBounds.height,
+        path: commands,
+        pathBounds,
+        stroke: typeof path.stroke === 'string' ? path.stroke : brushColorRef.current,
+        strokeWidth,
+      });
+      canvas.requestRenderAll();
+    });
 
     const syncSelection = (event: any) => {
       if (syncingSelection.current) return;
-      const ids = layerIdsFromSelection(event.selected?.length > 1
-        ? new ActiveSelection(event.selected, { canvas })
-        : event.selected?.[0] ?? event.target);
+      // selection:updated の selected は今回追加された差分だけなので、常に現在のActiveObjectから全件取る。
+      const ids = layerIdsFromSelection(canvas.getActiveObject() ?? event.target);
       const current = useEditorStore.getState().selectedIds;
-      if (ids.length !== current.length || ids.some((id, index) => id !== current[index])) setSelectedIds(ids);
+      if (ids.length !== current.length || ids.some((id, index) => id !== current[index])) {
+        setSelectedIds(ids, { expandGroups: !(event.e?.metaKey || event.e?.ctrlKey) });
+      }
     };
     canvas.on('selection:created', syncSelection);
     canvas.on('selection:updated', syncSelection);
     canvas.on('selection:cleared', () => {
+      configureSelectionScaling(canvas, documentRef.current, []);
       if (!syncingSelection.current && useEditorStore.getState().selectedIds.length) setSelectedIds([]);
     });
 
-    const commit = async (event: any) => {
+    // commitの直前にはFabric側の座標が変わっているため、拒否時に見た目も確実に巻き戻せるよう保持する。
+    const transformSnapshots = new WeakMap<FabricObject, TransformSnapshot>();
+    canvas.on('before:transform', (event: any) => {
+      const target = (event.transform?.target ?? event.target) as FabricObject | undefined;
+      if (target) transformSnapshots.set(target, transformSnapshot(target));
+    });
+
+    const syncTextSelection = (event: any) => {
+      const target = event.target as StyledTextbox | undefined;
+      const layerId = (target as StudioObject | undefined)?.layerId;
+      if (!target || !layerId) return;
+      setTextSelection({
+        layerId,
+        start: Math.max(0, target.selectionStart ?? 0),
+        end: Math.max(0, target.selectionEnd ?? 0),
+      });
+    };
+    canvas.on('text:selection:changed', syncTextSelection);
+    canvas.on('text:editing:entered', syncTextSelection);
+
+    const commit = async (event: any, isTransform: boolean) => {
       const target = event.target as StudioObject | ActiveSelection | undefined;
       if (!target) return;
+      const ids = layerIdsFromSelection(target);
+      const page = documentRef.current;
+      if (isTransform && (hasLockedGroupMember(page, ids) || ids.some((id) => page.layers[id]?.locked))) {
+        const snapshot = transformSnapshots.get(target);
+        if (snapshot) target.set(snapshot);
+        target.setCoords();
+        canvas.requestRenderAll();
+        useEditorStore.getState().notify('ロック中のレイヤーを含むグループは変形できません');
+        return;
+      }
       let objects: StudioObject[];
       if (target instanceof ActiveSelection) {
-        const ids = layerIdsFromSelection(target);
+        // onDeselectはActiveSelectionを空にするため、参照を先に保持する。
+        objects = target.getObjects() as StudioObject[];
         syncingSelection.current = true;
         canvas.discardActiveObject();
         syncingSelection.current = false;
-        objects = target.getObjects() as StudioObject[];
         setSelectedIds(ids);
       } else objects = [target];
-      const commands = objects.flatMap((object) => {
+      const patches = objects.flatMap((object) => {
         const id = object.layerId;
         const layer = id ? documentRef.current.layers[id] : undefined;
         if (!id || !layer || layer.locked) return [];
-        return [{ type: 'layer.patch' as const, pageId: documentRef.current.id, layerId: id, patch: patchFromObject(object, layer) }];
+        return [{ layerId: id, patch: patchFromObject(object, layer) }];
       });
-      if (commands.length) await applyCommands(commands, objects.map((item) => item.layerId!).filter(Boolean));
+      if (patches.length) await applyCommands([{
+        type: 'layer.patchMany', pageId: documentRef.current.id, patches,
+      }], objects.map((item) => item.layerId!).filter(Boolean));
     };
-    canvas.on('object:modified', commit);
-    canvas.on('text:editing:exited', commit);
+    canvas.on('object:modified', (event) => { void commit(event, true); });
+    canvas.on('text:editing:exited', (event) => { void commit(event, false); });
 
     const cancelDraft = () => {
       const draft = draftRef.current;
@@ -748,7 +1351,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
         if (layer && end > start) {
           event.preventDefault();
           event.stopPropagation();
-          const graphemes = Array.from(layer.text);
+          const graphemes = splitGraphemes(layer.text);
           const delta = ((event.code === 'Period' || event.key === '>') ? 1 : -1) * (event.altKey ? 10 : 2);
           const charSizes = { ...(layer.charSizes ?? {}) };
           for (let index = start; index < end; index += 1) {
@@ -761,7 +1364,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
           }
           active.studioLayer = { ...layer, charSizes };
           active.studioSizesDirty = true;
-          (active as unknown as { styles: unknown }).styles = fabricStylesFromCharSizes(active.studioLayer) ?? {};
+          (active as unknown as { styles: unknown }).styles = fabricStylesFromTextLayer(active.studioLayer) ?? {};
           active.initDimensions();
           active.setCoords();
           active.dirty = true; // studioLayer 直接変更はビットマップキャッシュを無効化しないため
@@ -870,12 +1473,17 @@ export function CanvasStage({ document }: { document: DesignPage }) {
     const canvas = fabricCanvas.current;
     if (!canvas) return;
     // 描画ツール中はレイヤーへのヒット判定を止め、全面背景の上でも図形を描けるようにする
-    canvas.skipTargetFind = tool === 'hand' || isDraftTool(tool);
+    canvas.isDrawingMode = tool === 'brush';
+    if (canvas.freeDrawingBrush) {
+      canvas.freeDrawingBrush.color = brushColor;
+      canvas.freeDrawingBrush.width = brushWidth;
+    }
+    canvas.skipTargetFind = tool === 'hand' || tool === 'brush' || isDraftTool(tool);
     canvas.selection = tool === 'select';
     canvas.defaultCursor = tool === 'hand' ? 'grab' : tool === 'select' ? 'default' : 'crosshair';
-    if (isDraftTool(tool) && canvas.getActiveObject()) canvas.discardActiveObject();
+    if ((isDraftTool(tool) || tool === 'brush') && canvas.getActiveObject()) canvas.discardActiveObject();
     canvas.requestRenderAll();
-  }, [tool]);
+  }, [brushColor, brushWidth, tool]);
 
   useEffect(() => {
     const canvas = fabricCanvas.current;
@@ -911,6 +1519,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
           }
         }
       } else if (selected.length > 1) canvas.setActiveObject(new ActiveSelection(selected, { canvas }));
+      configureSelectionScaling(canvas, document, selectedIds);
       canvas.requestRenderAll();
       syncingSelection.current = false;
     };
@@ -941,6 +1550,7 @@ export function CanvasStage({ document }: { document: DesignPage }) {
     canvas.discardActiveObject();
     if (selected.length === 1) canvas.setActiveObject(selected[0]!);
     else if (selected.length > 1) canvas.setActiveObject(new ActiveSelection(selected, { canvas }));
+    configureSelectionScaling(canvas, documentRef.current, selectedIds);
     canvas.requestRenderAll();
     syncingSelection.current = false;
   }, [selectedIds]);

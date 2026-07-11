@@ -60,6 +60,27 @@ afterEach(async () => {
 });
 
 describe('Layer Studio API', () => {
+  it('archives documents outside the active list and restores them', async () => {
+    const created = await createDocument();
+    const archived = await request<DocumentEnvelope & { archivedAt: string }>(`/documents/${created.document.id}/archive`, {
+      method: 'POST', body: JSON.stringify({ archived: true }),
+    });
+    expect(archived.response.status).toBe(200);
+    expect(archived.body.archivedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+
+    const activeList = await request<{ documents: Array<DocumentEnvelope & { archivedAt: string | null }> }>('/documents');
+    expect(activeList.body.documents).toHaveLength(0);
+    const archivedList = await request<{ documents: Array<DocumentEnvelope & { archivedAt: string | null }> }>('/documents?archived=true');
+    expect(archivedList.body.documents.map((item) => item.document.id)).toEqual([created.document.id]);
+
+    const restored = await request<DocumentEnvelope & { archivedAt: null }>(`/documents/${created.document.id}/archive`, {
+      method: 'POST', body: JSON.stringify({ archived: false }),
+    });
+    expect(restored.body.archivedAt).toBeNull();
+    const restoredList = await request<{ documents: Array<DocumentEnvelope> }>('/documents');
+    expect(restoredList.body.documents.map((item) => item.document.id)).toEqual([created.document.id]);
+  });
+
   it('applies idempotent commands, rejects stale revisions, and restores history', async () => {
     const created = await createDocument();
     const layer = createLayer('text', { text: 'APIから追加' });
@@ -167,8 +188,11 @@ describe('Layer Studio API', () => {
   it('round-trips a portable JSON project and assigns a new id on collision', async () => {
     const created = await createDocument();
     const exported = await fetch(`${context.baseUrl}/api/v1/documents/${created.document.id}/export?format=json`);
+    const exportedData = await exported.arrayBuffer();
+    const bundle = JSON.parse(Buffer.from(exportedData).toString('utf8'));
+    expect(bundle).toMatchObject({ version: 3, document: { schemaVersion: 3 } });
     const form = new FormData();
-    form.append('file', new Blob([await exported.arrayBuffer()], { type: 'application/json' }), 'project.json');
+    form.append('file', new Blob([exportedData], { type: 'application/json' }), 'project.json');
     const imported = await request<DocumentEnvelope>('/import', { method: 'POST', body: form });
     expect(imported.response.status).toBe(201);
     expect(imported.body.document.id).not.toBe(created.document.id);

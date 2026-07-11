@@ -161,7 +161,7 @@ layerCommand.command('show').argument('<document>').argument('<layer>').action(a
 
 const addLayer = addMutationRevision(layerCommand.command('add')
   .argument('<document>')
-  .argument('<type>', 'text|rectangle|ellipse|line|image|shape')
+  .argument('<type>', 'text|rectangle|ellipse|line|path|image|shape')
   .option('--name <name>')
   .option('--x <px>', 'X座標', numberValue)
   .option('--y <px>', 'Y座標', numberValue)
@@ -180,7 +180,7 @@ const addLayer = addMutationRevision(layerCommand.command('add')
   .option('--inner-ratio <0..1>', '星の内径比率（shape=star用）', numberValue)
   .option('--file <path>', '画像ファイル'));
 addLayer.action(async (documentId: string, rawType: string, options) => {
-  const allowed: LayerType[] = ['text', 'rectangle', 'ellipse', 'line', 'image', 'shape'];
+  const allowed: LayerType[] = ['text', 'rectangle', 'ellipse', 'line', 'path', 'image', 'shape'];
   if (!allowed.includes(rawType as LayerType)) throw new InvalidArgumentError(`未対応type: ${rawType}`);
   const type = rawType as LayerType;
   const seed: Record<string, unknown> = {};
