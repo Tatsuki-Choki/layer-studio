@@ -332,6 +332,47 @@ input[type="range"]::-moz-range-thumb {
 }
 .home-list-tabs button { min-height: 28px; padding: 0 12px; border-radius: 999px; color: var(--text-2); font-size: 11px; font-weight: 590; }
 .home-list-tabs button.active { color: var(--text); background: var(--glass-strong); box-shadow: var(--control-shadow); }
+.library-action {
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  color: var(--text-2);
+  background: var(--fill);
+  box-shadow: inset 0 0 0 1px var(--separator);
+  font-size: 11px;
+  font-weight: 590;
+}
+.library-action:hover { color: var(--accent); }
+.library-action.danger { color: var(--danger); }
+.library-action:disabled { opacity: .42; pointer-events: none; }
+
+.home-sort { display: flex; align-items: center; gap: 6px; }
+.home-sort span { font-size: 11px; font-weight: 590; }
+.home-sort select {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 999px;
+  color: var(--text);
+  background: var(--fill);
+  box-shadow: inset 0 0 0 1px var(--separator);
+  font-size: 11px;
+  font-weight: 590;
+  cursor: pointer;
+}
+
+.rename-input {
+  width: 100%;
+  padding: 2px 6px;
+  margin: -2px -6px 0;
+  border: 0;
+  border-radius: 7px;
+  color: var(--text);
+  background: var(--fill);
+  box-shadow: inset 0 0 0 1.5px var(--accent-ring);
+  font-size: 13px;
+  font-weight: 590;
+}
 
 .preset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
 .preset-card {
@@ -400,6 +441,29 @@ input[type="range"]::-moz-range-thumb {
 
 .recent-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
 .recent-card { position: relative; }
+.recent-card.selected .recent-preview {
+  box-shadow:
+    0 14px 34px -16px var(--shadow-ambient),
+    inset 0 0 0 3px var(--accent),
+    inset 0 1.5px .5px -.5px var(--glass-bevel);
+}
+.archive-select-control {
+  position: absolute;
+  z-index: 4;
+  top: 10px;
+  left: 10px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  color: #fff;
+  background: var(--glass-strong);
+  box-shadow: var(--control-shadow), inset 0 0 0 1.5px color-mix(in srgb, var(--text) 35%, transparent);
+  font-size: 15px;
+  font-weight: 750;
+}
+.archive-select-control[aria-pressed="true"] { background: var(--accent); box-shadow: var(--control-shadow); }
 .recent-open { display: block; width: 100%; padding: 0; text-align: left; border-radius: 18px; color: var(--text); }
 .recent-card-actions {
   position: absolute;

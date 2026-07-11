@@ -181,6 +181,15 @@ export function LineIcon(props: IconProps) {
   return <Icon {...props}><path d="M4.2 15.8 15.8 4.2" /></Icon>;
 }
 
+export function PencilIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="m12.4 4.1 3.5 3.5-8.3 8.3-4.1.6.6-4.1Z" />
+      <path d="m10.9 5.6 3.5 3.5" />
+    </Icon>
+  );
+}
+
 export function BrushIcon(props: IconProps) {
   return (
     <Icon {...props}>

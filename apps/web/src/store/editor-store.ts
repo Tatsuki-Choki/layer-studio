@@ -48,6 +48,8 @@ type StudioState = {
   createDocument: (input: { name?: string; width: number; height: number; background?: string }) => Promise<void>;
   openDocument: (id: string, updateHistory?: boolean) => Promise<void>;
   deleteDocument: (id: string) => Promise<void>;
+  deleteDocuments: (ids: string[]) => Promise<void>;
+  renameDocument: (id: string, name: string) => Promise<void>;
   archiveDocument: (id: string) => Promise<void>;
   restoreDocument: (id: string) => Promise<void>;
   goHome: () => Promise<void>;
@@ -366,6 +368,47 @@ export const useEditorStore = create<StudioState>((set, get) => {
       } catch (error) {
         notify(messageFromError(error));
       }
+    },
+
+    renameDocument: async (id, name) => {
+      const clean = name.trim();
+      const summary = [...get().recent, ...get().archived].find((item) => item.id === id);
+      if (!summary || !clean || clean === summary.name) return;
+      try {
+        const envelope = await studioApi.sendCommands(id, {
+          commandId: crypto.randomUUID(),
+          clientId,
+          baseRevision: summary.revision,
+          commands: [{ type: 'document.patch', patch: { name: clean } }],
+        });
+        const apply = (list: DocumentSummary[]) => list.map((item) => item.id === id
+          ? { ...item, name: envelope.document.name, revision: envelope.revision, updatedAt: envelope.document.updatedAt }
+          : item);
+        set((state) => ({ recent: apply(state.recent), archived: apply(state.archived) }));
+      } catch (error) {
+        notify(messageFromError(error));
+        // 一覧のrevisionが古くて409になった場合に備えて取り直す
+        try {
+          const [recent, archived] = await Promise.all([studioApi.listDocuments(), studioApi.listDocuments(true)]);
+          set({ recent, archived });
+        } catch { /* オフライン時はトーストのみ */ }
+      }
+    },
+
+    deleteDocuments: async (ids) => {
+      const uniqueIds = [...new Set(ids)];
+      const results = await Promise.allSettled(uniqueIds.map((id) => studioApi.deleteDocument(id)));
+      const deletedIds = new Set(uniqueIds.filter((_, index) => results[index]?.status === 'fulfilled'));
+      if (deletedIds.size) {
+        set((state) => ({
+          recent: state.recent.filter((document) => !deletedIds.has(document.id)),
+          archived: state.archived.filter((document) => !deletedIds.has(document.id)),
+        }));
+      }
+      const failedCount = uniqueIds.length - deletedIds.size;
+      notify(failedCount
+        ? `${deletedIds.size}件を削除しました。${failedCount}件は削除できませんでした`
+        : `${deletedIds.size}件のデザインを削除しました`);
     },
 
     archiveDocument: async (id) => {

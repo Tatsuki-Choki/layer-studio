@@ -52,18 +52,48 @@ test('home, browser editing, persistence, and CLI live sync', async ({ page }) =
 test('archives designs outside the home list and restores them', async ({ page }) => {
   await page.goto('/');
   await page.locator('.preset-card').filter({ hasText: '正方形' }).first().click();
+  await expect(page).toHaveURL(/\/document\/[0-9a-f-]{36}$/i);
+  const documentId = page.url().split('/').pop()!;
   await page.getByRole('button', { name: 'ホーム' }).click();
-  await expect(page.getByRole('button', { name: '正方形デザインをアーカイブ' })).toBeVisible();
+  const targetCard = page.locator('.recent-card').filter({ has: page.locator(`img[src*="${documentId}"]`) });
+  await expect(targetCard).toBeVisible();
 
-  await page.getByRole('button', { name: '正方形デザインをアーカイブ' }).click();
-  await expect(page.getByRole('button', { name: '正方形デザインをアーカイブ' })).toHaveCount(0);
+  await targetCard.getByRole('button', { name: '正方形デザインをアーカイブ' }).click();
+  await expect(targetCard).toHaveCount(0);
   await page.getByRole('button', { name: 'アーカイブ', exact: true }).click();
-  await expect(page.getByRole('button', { name: '正方形デザインを復元' })).toBeVisible();
+  const archivedCard = page.locator('.recent-card').filter({ has: page.locator(`img[src*="${documentId}"]`) });
+  await expect(archivedCard).toBeVisible();
 
-  await page.getByRole('button', { name: '正方形デザインを復元' }).click();
-  await expect(page.getByText('アーカイブは空です')).toBeVisible();
+  await archivedCard.getByRole('button', { name: '正方形デザインを復元' }).click();
+  await expect(archivedCard).toHaveCount(0);
   await page.getByRole('button', { name: 'デザイン', exact: true }).click();
-  await expect(page.getByRole('button', { name: '正方形デザインをアーカイブ' })).toBeVisible();
+  await expect(page.locator('.recent-card').filter({ has: page.locator(`img[src*="${documentId}"]`) })).toBeVisible();
+});
+
+test('selects and permanently deletes multiple archived designs', async ({ page, request }) => {
+  const suffix = Math.random().toString(36).slice(2, 9);
+  const names = [`一括削除A-${suffix}`, `一括削除B-${suffix}`];
+  const ids: string[] = [];
+  for (const name of names) {
+    const created = await request.post('/api/v1/documents', { data: { name, width: 320, height: 320 } });
+    expect(created.ok()).toBeTruthy();
+    const payload = await created.json() as { document: { id: string } };
+    ids.push(payload.document.id);
+    const archived = await request.post(`/api/v1/documents/${payload.document.id}/archive`, { data: { archived: true } });
+    expect(archived.ok()).toBeTruthy();
+  }
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'アーカイブ', exact: true }).click();
+  await page.getByRole('button', { name: '選択', exact: true }).click();
+  for (const name of names) await page.getByRole('button', { name: `${name}を選択` }).click();
+  await page.getByRole('button', { name: '2件を削除' }).click();
+  await expect(page.getByRole('alertdialog', { name: '選択したデザインの削除' })).toBeVisible();
+  await page.getByRole('alertdialog', { name: '選択したデザインの削除' }).getByRole('button', { name: '削除する' }).click();
+
+  for (const id of ids) {
+    await expect(page.locator('.recent-card').filter({ has: page.locator(`img[src*="${id}"]`) })).toHaveCount(0);
+  }
 });
 
 test('dark and reduced-transparency appearance settings', async ({ page }) => {
